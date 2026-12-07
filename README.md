@@ -135,11 +135,22 @@ The terminal button in the top bar shows the installer output exactly as it is p
 
 When the game exits, run `drip fix --last` or open **Last run** in the app.
 
+### How does DRIP find the prefix?
+
+It works with any Wine setup, without launcher-specific configuration:
+
+1. The `.exe` is inside a prefix (`drive_c/...`).
+2. The game is in a Steam library: `compatdata/<appid>/pfx`.
+3. The program was **seen running**. Each time DRIP sees a running Windows program (the Running page, `drip ps` or `drip run`), it remembers which prefix and which Wine ran that `.exe`. Start the game once, from any launcher or plain `wine`, and DRIP knows its prefix from then on.
+4. Lutris game settings, `WINEPREFIX`, and finally `~/.wine`.
+
+You can always choose the prefix yourself (`--prefix`, or **Choose the prefix myself** in the app).
+
 ### Which Wine is used for installing?
 
 The Wine or Proton that created the prefix, chosen in this order:
 
-1. `--wine`, or the Wine of the process if you gave a PID
+1. `--wine`, the Wine of the process if you gave a PID, or the Wine that was seen running the program in that prefix
 2. `protontricks <appid>` for Steam prefixes (`compatdata/<appid>/pfx`)
 3. The build recorded by the launcher: Proton `config_info` (Steam, umu), Bottles `bottle.yml`, Heroic and Lutris game settings
 4. `wine` from your `PATH`
@@ -159,6 +170,7 @@ If the location of the `.exe` and `WINEPREFIX` point to different prefixes, DRIP
 | `~/.config/depfinder/config` | settings |
 | `~/.local/state/depfinder/yedekler/` | registry backups |
 | `~/.local/state/depfinder/runs/` | logs and reports from `drip run` |
+| `~/.local/state/depfinder/seen` | which prefix each program was seen running in |
 | `~/.cache/depfinder/downloads/` | downloaded installers |
 
 ## License

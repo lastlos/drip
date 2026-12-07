@@ -717,7 +717,9 @@ impl App {
             return;
         }
         self.procs_at = Some(Instant::now());
-        self.procs = process::find_wine_processes(true).into_iter().filter(|p| !p.is_wineserver).collect();
+        let found = process::find_wine_processes(true);
+        drip::seen::record(&found);
+        self.procs = found.into_iter().filter(|p| !p.is_wineserver).collect();
         let live: Vec<u32> = self.procs.iter().map(|p| p.pid).collect();
         self.auto.retain(|pid, _| live.contains(pid));
         self.auto_views.retain(|pid, _| live.contains(pid));

@@ -261,8 +261,9 @@ fn cmd_config(key: Option<String>, value: Option<String>) -> anyhow::Result<()> 
 }
 
 fn cmd_ps(all: bool, use_env: bool) {
-    let procs: Vec<WineProcess> =
-        process::find_wine_processes(use_env).into_iter().filter(|p| all || !p.is_wineserver).collect();
+    let found = process::find_wine_processes(use_env);
+    drip::seen::record(&found);
+    let procs: Vec<WineProcess> = found.into_iter().filter(|p| all || !p.is_wineserver).collect();
 
     if procs.is_empty() {
         println!("No running Wine processes found.");

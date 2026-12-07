@@ -1,4 +1,4 @@
-//! depfinder çekirdek kütüphanesi. CLI (ve ileride GUI) bunun üzerine kurulur.
+//! DRIP çekirdek kütüphanesi. CLI ve GUI bunun üzerine kurulur.
 
 pub mod backup;
 pub mod config;
@@ -12,4 +12,5 @@ pub mod report;
 pub mod rules;
 pub mod runner;
 pub mod scan;
+pub mod seen;
 pub mod target;

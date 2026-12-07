@@ -2,7 +2,7 @@
 //! CLI ve GUI ortak kullanır.
 
 use crate::prefix::Prefix;
-use crate::{process, runner, scan};
+use crate::{process, runner, scan, seen};
 use anyhow::{Context, Result, bail};
 use std::path::PathBuf;
 
@@ -18,7 +18,9 @@ pub struct Target {
 
 pub fn resolve(target: &str, prefix_arg: Option<PathBuf>) -> Result<Target> {
     let t = if let Ok(pid) = target.parse::<u32>() {
-        let p = process::find_wine_processes(true)
+        let procs = process::find_wine_processes(true);
+        seen::record(&procs);
+        let p = procs
             .into_iter()
             .find(|p| p.pid == pid)
             .with_context(|| format!("PID {pid} is not a running Wine process (see drip ps)"))?;
@@ -62,7 +64,13 @@ pub fn resolve(target: &str, prefix_arg: Option<PathBuf>) -> Result<Target> {
                 }
             }
         };
-        Target { exe, prefix, wine: None, note }
+        // Program bu prefix'te çalışırken görüldüyse onu çalıştıran wine ile kurulsun
+        let wine = seen::lookup(&exe)
+            .filter(|s| std::fs::canonicalize(&s.prefix).ok() == std::fs::canonicalize(&prefix).ok())
+            .and_then(|s| s.wine_bin_dir)
+            .map(|d| d.join("wine"))
+            .filter(|w| w.is_file());
+        Target { exe, prefix, wine, note }
     };
     if !Prefix::looks_valid(&t.prefix) {
         bail!("{} is not a Wine prefix (no system.reg / drive_c)", t.prefix.display());

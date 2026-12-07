@@ -135,11 +135,22 @@ install -Dm755 target/release/drip-gui ~/.local/bin/drip-gui   # оба файл
 
 После выхода из игры запустите `drip fix --last` или откройте **Last run** в приложении.
 
+### Как DRIP находит префикс?
+
+Он работает с любой средой Wine, без настроек под конкретный лаунчер:
+
+1. `.exe` лежит внутри префикса (`drive_c/...`).
+2. Игра находится в библиотеке Steam: `compatdata/<appid>/pfx`.
+3. Программа **была замечена запущенной**. Каждый раз, когда DRIP видит запущенную Windows-программу (страница Running, `drip ps` или `drip run`), он запоминает, в каком префиксе и каким Wine запускался этот `.exe`. Запустите игру один раз — из любого лаунчера или просто через `wine`, — и DRIP будет знать её префикс.
+4. Настройки игр Lutris, `WINEPREFIX` и в последнюю очередь `~/.wine`.
+
+Префикс всегда можно указать вручную (`--prefix` или **Choose the prefix myself** в приложении).
+
 ### Каким Wine выполняется установка?
 
 Тем Wine или Proton, который создал префикс. Он выбирается в таком порядке:
 
-1. `--wine` или Wine процесса, если указан PID
+1. `--wine`, Wine процесса, если указан PID, или Wine, которым программа запускалась в этом префиксе
 2. `protontricks <appid>` для префиксов Steam (`compatdata/<appid>/pfx`)
 3. Сборка, записанная лаунчером: Proton `config_info` (Steam, umu), Bottles `bottle.yml`, настройки игр Heroic и Lutris
 4. `wine` из `PATH`
@@ -159,6 +170,7 @@ install -Dm755 target/release/drip-gui ~/.local/bin/drip-gui   # оба файл
 | `~/.config/depfinder/config` | настройки |
 | `~/.local/state/depfinder/yedekler/` | резервные копии реестра |
 | `~/.local/state/depfinder/runs/` | логи и отчёты `drip run` |
+| `~/.local/state/depfinder/seen` | в каком префиксе была замечена каждая программа |
 | `~/.cache/depfinder/downloads/` | скачанные установщики |
 
 ## Лицензия

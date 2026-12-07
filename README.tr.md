@@ -135,11 +135,22 @@ Diğer sayfalar:
 
 Oyun kapandıktan sonra `drip fix --last` çalıştır ya da uygulamada **Last run** sayfasını aç.
 
+### DRIP prefix'i nasıl bulur?
+
+Başlatıcıya özel bir ayar gerekmeden her Wine ortamıyla çalışır:
+
+1. `.exe` bir prefix'in içindedir (`drive_c/...`).
+2. Oyun bir Steam kütüphanesindedir: `compatdata/<appid>/pfx`.
+3. Program **çalışırken görülmüştür**. DRIP çalışan bir Windows programını her gördüğünde (Running sayfası, `drip ps` ya da `drip run`), o `.exe`'yi hangi prefix'in ve hangi Wine'ın çalıştırdığını hatırlar. Oyunu herhangi bir başlatıcıdan ya da düz `wine` ile bir kez aç, DRIP prefix'ini bundan sonra bilir.
+4. Lutris oyun ayarları, `WINEPREFIX` ve son olarak `~/.wine`.
+
+Prefix'i her zaman kendin de seçebilirsin (`--prefix` ya da uygulamada **Choose the prefix myself**).
+
 ### Kurulumda hangi Wine kullanılır?
 
 Prefix'i oluşturan Wine/Proton, şu sırayla seçilir:
 
-1. `--wine`, ya da PID verildiyse o sürecin Wine'ı
+1. `--wine`, PID verildiyse o sürecin Wine'ı ya da programı o prefix'te çalışırken görülen Wine
 2. Steam prefix'leri (`compatdata/<appid>/pfx`) için `protontricks <appid>`
 3. Başlatıcının kaydettiği kurulum: Proton `config_info` (Steam, umu), Bottles `bottle.yml`, Heroic ve Lutris oyun ayarları
 4. `PATH`'teki `wine`
@@ -159,6 +170,7 @@ Prefix'i oluşturan Wine/Proton, şu sırayla seçilir:
 | `~/.config/depfinder/config` | ayarlar |
 | `~/.local/state/depfinder/yedekler/` | registry yedekleri |
 | `~/.local/state/depfinder/runs/` | `drip run` logları ve raporları |
+| `~/.local/state/depfinder/seen` | hangi programın hangi prefix'te çalışırken görüldüğü |
 | `~/.cache/depfinder/downloads/` | indirilen kurulum dosyaları |
 
 ## Lisans

@@ -75,13 +75,15 @@ fn is_api_set(dll: &str) -> bool {
 
 /// Exe'nin ait olduğu prefix'i bulur: exe prefix içindeyse oradan, Steam
 /// kütüphanesindeyse appmanifest → compatdata/<appid>/pfx üzerinden.
-/// Başlatıcı kayıtları da (Lutris) denenir. Dönen metin: prefix'in nereden bulunduğu.
+/// Sonra program daha önce çalışırken görüldüyse o prefix (başlatıcıdan bağımsız, `seen`), en son
+/// başlatıcı kayıtları (Lutris). Dönen metin: prefix'in nereden bulunduğu.
 pub fn guess_prefix(exe: &Path) -> Option<(PathBuf, String)> {
     if let Some(p) = crate::prefix::enclosing_prefix(exe) {
         return Some((p, "the exe is inside the prefix".into()));
     }
     steam_prefix_for(exe)
         .map(|p| (p, "Steam library (appmanifest)".into()))
+        .or_else(|| crate::seen::lookup(exe).map(|s| (s.prefix, "seen running in this prefix".into())))
         .or_else(|| crate::launchers::prefix_for_exe(exe))
 }
 

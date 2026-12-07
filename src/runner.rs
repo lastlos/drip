@@ -24,6 +24,8 @@ pub const DEFAULT_WINEDEBUG: &str = "fixme-all,+msgbox";
 /// Ana süreç bittikten sonra stderr'i tutan başka yazıcılar (wineserver, oyunun
 /// başlattığı alt süreçler) için en fazla bu kadar sessizlik beklenir.
 const DRAIN_IDLE: Duration = Duration::from_secs(3);
+/// `run` sırasında çalışan Wine programlarına bu aralıkla bakılır (exe → prefix hatırlanır).
+const SEEN_EVERY: Duration = Duration::from_secs(10);
 
 pub struct RunOptions {
     /// Programın stderr'ini terminale de geçir
@@ -133,6 +135,8 @@ pub fn run(
     let mut exit_status = None;
     let mut last_activity = Instant::now();
     let mut echo_out = std::io::stderr();
+    // Oyun çalışırken exe → prefix eşleşmesini hatırla (sonra `drip fix oyun.exe` prefix'i bulur)
+    let mut last_seen = Instant::now().checked_sub(SEEN_EVERY - Duration::from_secs(3)).unwrap_or_else(Instant::now);
 
     loop {
         match rx.recv_timeout(Duration::from_millis(200)) {
@@ -160,6 +164,10 @@ pub fn run(
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
             Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+        if exit_status.is_none() && last_seen.elapsed() >= SEEN_EVERY {
+            last_seen = Instant::now();
+            crate::seen::record(&crate::process::find_wine_processes(true));
         }
         if exit_status.is_none() {
             if let Some(st) = child.try_wait()? {
