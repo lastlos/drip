@@ -1,0 +1,46 @@
+name: Missing runtime not detected
+description: A program needed something (a DLL, .NET, Visual C++ …) that DRIP did not find or suggest
+labels: [detection]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        These reports make DRIP's detection better. Command output contains folder paths from your computer; replace anything you don't want to share.
+  - type: input
+    id: program
+    attributes:
+      label: Program or game
+      description: Name, and a store link if there is one
+    validations:
+      required: true
+  - type: textarea
+    id: symptom
+    attributes:
+      label: What did the program do?
+      description: Black screen, crash, error dialog (please copy its text) …
+    validations:
+      required: true
+  - type: textarea
+    id: fix
+    attributes:
+      label: What fixed it?
+      description: For example `winetricks vcrun2019`, or a DLL you copied. Leave empty if it is still broken.
+  - type: textarea
+    id: scan
+    attributes:
+      label: Output of `drip scan <program.exe>`
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: Error log (optional)
+      description: |
+        Start the program with `drip run -- <command>` (Steam: launch option `drip run -- %command%`) and attach the log it writes, or paste the lines that mention missing DLLs or functions.
+      render: text
+  - type: input
+    id: wine
+    attributes:
+      label: Wine or Proton version
+      placeholder: wine-9.0, GE-Proton9-20, Proton 9.0 …

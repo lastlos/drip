@@ -1,0 +1,78 @@
+name: Bug report
+description: DRIP crashed, installed something wrong, or the app misbehaves
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting! Command output contains folder paths from your computer (for example your user name in `/home/<name>/…`). Replace anything you don't want to share before posting.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What did you do, and what went wrong?
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What did you expect?
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: DRIP version
+      description: Output of `drip --version`, or the AppImage file name
+      placeholder: drip 0.2.0
+    validations:
+      required: true
+  - type: dropdown
+    id: install
+    attributes:
+      label: How did you install DRIP?
+      options:
+        - AppImage
+        - Arch package (PKGBUILD)
+        - Built from source
+    validations:
+      required: true
+  - type: input
+    id: distro
+    attributes:
+      label: Linux distribution
+      placeholder: Arch Linux, Ubuntu 24.04, SteamOS …
+    validations:
+      required: true
+  - type: dropdown
+    id: launcher
+    attributes:
+      label: How do you start the program?
+      multiple: true
+      options:
+        - Steam (Proton)
+        - Lutris
+        - Heroic
+        - Bottles
+        - umu-launcher
+        - Plain wine
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: wine
+    attributes:
+      label: Wine or Proton version
+      placeholder: wine-9.0, GE-Proton9-20, Proton 9.0 …
+  - type: textarea
+    id: scan
+    attributes:
+      label: Output of `drip scan <program.exe>`
+      description: If the problem is about a specific program
+      render: text
+  - type: textarea
+    id: terminal
+    attributes:
+      label: Terminal output
+      description: For install problems, the output of `drip fix …`, or the app's terminal panel (button in the top bar)
+      render: text
