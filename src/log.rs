@@ -92,6 +92,42 @@ static RE_WEBVIEW: LazyLock<Regex> = LazyLock::new(|| {
         .unwrap()
 });
 
+/// .NET ana bilgisayarı (hostfxr) eksik çerçeveyi stderr'e ve hata penceresine yazar:
+/// "Framework: 'Microsoft.WindowsDesktop.App', version '6.0.0' (x64)" (eski sürümler:
+/// "The framework 'Microsoft.NETCore.App', version '3.1.0' was not found.")
+static RE_DOTNET_FW: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"[Ff]ramework:? '(Microsoft\.[A-Za-z]+\.App)', version '(\d+)\.").unwrap()
+});
+/// Mono/.NET: "Could not load file or assembly 'Microsoft.Xna.Framework, Version=4.0.0.0, …"
+static RE_ASSEMBLY: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"Could not load file or assembly '(Microsoft\.Xna\.Framework[\w.]*), Version=(\d+)\.(\d+)").unwrap()
+});
+static RE_HOSTFXR: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)required library hostfxr\.dll could not be found").unwrap());
+
+/// Metindeki .NET/XNA izlerini bileşene çevirir (log satırı ya da hata penceresi metni).
+fn managed_hints(report: &mut Report, text: &str, e: &Evidence) -> bool {
+    let mut found = false;
+    for c in RE_DOTNET_FW.captures_iter(text) {
+        let major = c[2].parse().unwrap_or(0);
+        match rules::dotnet_framework_component(&c[1], major) {
+            Some(comp) => report.add(comp, e.clone()),
+            None => report.add_unknown(e.clone()),
+        }
+        found = true;
+    }
+    for c in RE_ASSEMBLY.captures_iter(text) {
+        let id = match (&c[2], &c[3]) {
+            ("4", "0") => "xna40",
+            ("3", "1") => "xna31",
+            _ => continue,
+        };
+        report.add(rules::component(id), e.clone());
+        found = true;
+    }
+    found
+}
+
 static RE_MSGBOX: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"trace:msgbox:MSGBOX_OnInit L"((?:[^"\\]|\\.)*)"(\.\.\.)?"#).unwrap()
 });
@@ -171,6 +207,7 @@ pub fn analyze_line(report: &mut Report, line_no: usize, line: &str) {
             text.push('…');
         }
         let e = ev(Symptom::MessageBox { text: text.clone() });
+        managed_hints(report, &text, &e);
         // "MSVCP140.dll bulunamadı" türü pencerelerdeki DLL adları → bileşen
         for m in RE_DLL_NAME.find_iter(&text) {
             if let Some(comp) = rules::component_for_dll(m.as_str()) {
@@ -180,6 +217,18 @@ pub fn analyze_line(report: &mut Report, line_no: usize, line: &str) {
         if !report.messages.iter().any(|x| x.symptom == e.symptom) {
             report.messages.push(e);
         }
+        return;
+    }
+    if RE_DOTNET_FW.is_match(line) {
+        managed_hints(report, line, &ev(Symptom::Pattern { description: "the .NET host reports a missing framework" }));
+        return;
+    }
+    if RE_ASSEMBLY.is_match(line) {
+        managed_hints(report, line, &ev(Symptom::Pattern { description: "an XNA assembly could not be loaded" }));
+        return;
+    }
+    if RE_HOSTFXR.is_match(line) {
+        report.add_unknown(ev(Symptom::MissingDll { dll: "hostfxr.dll".into(), needed_by: None }));
         return;
     }
     if RE_MONO.is_match(line) {
@@ -215,6 +264,26 @@ mod tests {
 
     fn run(text: &str) -> Report {
         analyze(text.as_bytes()).unwrap()
+    }
+
+    #[test]
+    fn dotnet_host_and_xna_messages() {
+        let r = run(concat!(
+            "You must install or update .NET to run this application.\n",
+            "Framework: 'Microsoft.WindowsDesktop.App', version '8.0.0' (x64)\n",
+            "The framework 'Microsoft.NETCore.App', version '3.1.0' was not found.\n",
+            "Unhandled Exception: System.IO.FileNotFoundException: Could not load file or assembly ",
+            "'Microsoft.Xna.Framework.Game, Version=4.0.0.0, Culture=neutral' or one of its dependencies.\n",
+            "A fatal error occurred. The required library hostfxr.dll could not be found.\n",
+            "Framework: 'Microsoft.AspNetCore.App', version '8.0.0' (x64)\n",
+        ));
+        let ids: Vec<_> = r.detections.iter().map(|d| d.component.id).collect();
+        assert_eq!(ids, ["dotnetdesktop8", "dotnetcore3", "xna40"]);
+        assert_eq!(r.unknown.len(), 2, "{:?}", r.unknown);
+
+        // aynı bilgi hata penceresinde de gelir
+        let r = run(r#"trace:msgbox:MSGBOX_OnInit L"Framework: 'Microsoft.NETCore.App', version '6.0.0' (x86)""#);
+        assert_eq!(r.detections[0].component.id, "dotnet6");
     }
 
     #[test]

@@ -1,0 +1,53 @@
+# Maintainer: lastlos <https://github.com/lastlos>
+pkgname=drip
+pkgver=0.2.0
+pkgrel=1
+pkgdesc="Find and install missing runtimes (WebView2, Visual C++, .NET, DirectX) for Windows programs under Wine and Proton"
+arch=('x86_64')
+url="https://github.com/lastlos/drip"
+license=('MIT')
+depends=('gcc-libs' 'glibc' 'hicolor-icon-theme' 'libglvnd' 'libxkbcommon' 'wayland'
+         'libx11' 'libxcursor' 'libxi' 'libxrandr')
+makedepends=('cargo' 'git')
+optdepends=('wine: run installers in plain Wine prefixes'
+            'winetricks: install most components (Visual C++, DirectX, .NET)'
+            'protontricks: install into Steam (Proton) prefixes'
+            'zenity: file dialogs in the app'
+            'libnotify: desktop notifications from drip run'
+            'gsfonts: the interface font (Nimbus Sans)'
+            'ttf-dejavu: terminal font and extra glyphs')
+# Sürüm etiketinden çekilir: yeni sürümde yalnızca pkgver değişir
+source=("$pkgname::git+$url.git#tag=v$pkgver")
+sha256sums=('SKIP')
+
+prepare() {
+    cd "$pkgname"
+    export RUSTUP_TOOLCHAIN=stable
+    cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+    cd "$pkgname"
+    export RUSTUP_TOOLCHAIN=stable
+    export CARGO_TARGET_DIR=target
+    cargo build --frozen --release --features gui
+}
+
+check() {
+    cd "$pkgname"
+    export RUSTUP_TOOLCHAIN=stable
+    cargo test --frozen
+}
+
+package() {
+    cd "$pkgname"
+    install -Dm755 target/release/drip "$pkgdir/usr/bin/drip"
+    install -Dm755 target/release/drip-gui "$pkgdir/usr/bin/drip-gui"
+    install -Dm644 packaging/drip.desktop "$pkgdir/usr/share/applications/drip.desktop"
+    for s in 16 32 48 64 128 256; do
+        install -Dm644 "assets/drip-icon-$s.png" "$pkgdir/usr/share/icons/hicolor/${s}x${s}/apps/drip.png"
+    done
+    install -Dm644 assets/drip-icon.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/drip.svg"
+    install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+    install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
+}

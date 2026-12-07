@@ -206,6 +206,45 @@ pub fn webview2_action(runner: &Runner, prefix: &Prefix) -> Action {
     Action::WebView2 { channel, wine_version: wine.map(|w| w.0), required: required.map(|r| r.0) }
 }
 
+/// Kurulumu yapacak wine, prefix'i en son güncelleyen wine'a göre.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WineAge {
+    Same,
+    /// Daha yeni: ilk çalıştırmada prefix'in Wine dosyalarını günceller (wineboot -u)
+    Newer,
+    /// Daha eski: prefix'in Wine dosyalarını eski sürümle değiştirir
+    Older,
+}
+
+/// Wine bir prefix'i güncellediğinde kendi `share/wine/wine.inf` dosyasının değiştirilme zamanını
+/// prefix'teki `.update-timestamp`'e yazar; farklıysa bir sonraki açılışta prefix'i yeniden günceller.
+/// Bu, hangi wine'ın prefix'e "sahip" olduğunu sürüm numarası okumadan, her kurulum için (dağıtım
+/// wine'ı, Proton, GE, Lutris/Bottles runner'ları) aynı şekilde gösterir.
+/// None: karşılaştırılamıyor (protontricks prefix'in kendi Proton'unu kullanır, dosya yok, "disable").
+pub fn wine_age(runner: &Runner, prefix: &Prefix) -> Option<WineAge> {
+    let Runner::Wine { wine, .. } = runner else { return None };
+    let stamp: u64 = fs::read_to_string(prefix.root.join(".update-timestamp")).ok()?.trim().parse().ok()?;
+    let wine = fs::canonicalize(wine).unwrap_or_else(|_| wine.clone());
+    let root = wine.parent()?.parent()?;
+    let inf = [root.join("share/wine/wine.inf"), root.join("share/wine/wine/wine.inf")].into_iter().find(|p| p.is_file())?;
+    let mtime = fs::metadata(&inf).ok()?.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
+    Some(match mtime.cmp(&stamp) {
+        std::cmp::Ordering::Equal => WineAge::Same,
+        std::cmp::Ordering::Greater => WineAge::Newer,
+        std::cmp::Ordering::Less => WineAge::Older,
+    })
+}
+
+/// Plan için kullanıcıya gösterilecek uyarı (kurulumu engellemeyen durumlar).
+pub fn plan_warning(runner: &Runner, prefix: &Prefix) -> Option<String> {
+    (wine_age(runner, prefix)? == WineAge::Newer).then(|| {
+        "This Wine is newer than the one that last updated the prefix. It will update the prefix's Wine files \
+         first; the registry backup cannot undo that, and the older Wine/Proton may misbehave in this prefix \
+         afterwards. If the program runs with another Wine/Proton, install with that one instead (drip fix --wine <its wine>)."
+            .to_string()
+    })
+}
+
 pub fn plan(components: &[&'static Component], prefix: &Prefix, verbs: &BTreeSet<String>, runner: &Runner) -> Vec<Step> {
     let mut steps = components
         .iter()
@@ -225,6 +264,17 @@ pub fn plan(components: &[&'static Component], prefix: &Prefix, verbs: &BTreeSet
             Step { component: c, action }
         })
         .collect::<Vec<_>>();
+    // Eski bir wine prefix'in Wine dosyalarını eski sürümle değiştirir (registry yedeği bunu geri almaz):
+    // WebView2'deki gibi sürüm düşürme → hiçbir adımı çalıştırma.
+    if wine_age(runner, prefix) == Some(WineAge::Older) {
+        let why = "this Wine is older than the one that last updated the prefix; installing with it would \
+                   downgrade the prefix's Wine files. Install with the newer Wine/Proton that runs this program (drip fix --wine <its wine>), or start the program once while DRIP is open so it learns that Wine.";
+        for s in &mut steps {
+            if !matches!(s.action, Action::Unavailable(_)) {
+                s.action = Action::Unavailable(why.into());
+            }
+        }
+    }
     // Prefix'te EdgeUpdate servisi açıksa ve wine/winetricks çalıştıracaksak önce onu kapat.
     let runs_something = steps.iter().any(|s| !matches!(s.action, Action::Unavailable(_)));
     if runs_something && prefix.edgeupdate_service_enabled() {
@@ -605,6 +655,43 @@ mod tests {
         }
         let f = expected_mono_file(&p).expect("~/.wine'da appwiz.cpl'den okunmalı");
         assert!(f.starts_with("wine-mono-") && f.ends_with("-x86.msi"), "{f}");
+    }
+}
+
+#[cfg(test)]
+mod wine_age_tests {
+    use super::*;
+
+    #[test]
+    fn compares_wine_inf_time_with_prefix_stamp() {
+        let t = std::env::temp_dir().join(format!("drip-age-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&t);
+        let wine = t.join("wine-x/bin/wine");
+        fs::create_dir_all(wine.parent().unwrap()).unwrap();
+        fs::write(&wine, b"").unwrap();
+        let inf = t.join("wine-x/share/wine/wine.inf");
+        fs::create_dir_all(inf.parent().unwrap()).unwrap();
+        fs::write(&inf, b"").unwrap();
+        let mtime = fs::metadata(&inf).unwrap().modified().unwrap().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        let pfx = Prefix::new(t.join("pfx"));
+        fs::create_dir_all(&pfx.root).unwrap();
+        let runner = Runner::Wine { wine: wine.clone(), source: String::new() };
+        let age = |stamp: String| {
+            fs::write(pfx.root.join(".update-timestamp"), stamp).unwrap();
+            wine_age(&runner, &pfx)
+        };
+        assert_eq!(age(format!("{mtime}\n")), Some(WineAge::Same));
+        assert_eq!(age(format!("{}", mtime - 100)), Some(WineAge::Newer));
+        assert_eq!(age(format!("{}", mtime + 100)), Some(WineAge::Older));
+        assert_eq!(age("disable".into()), None);
+        assert!(plan_warning(&Runner::Proton { appid: "1".into() }, &pfx).is_none());
+
+        // eski wine: tüm adımlar engellenir
+        fs::write(pfx.root.join(".update-timestamp"), format!("{}", mtime + 100)).unwrap();
+        let verbs: BTreeSet<String> = ["vcrun2022".to_string()].into();
+        let steps = plan(&[crate::rules::component("vcrun2022")], &pfx, &verbs, &runner);
+        assert!(steps.iter().all(|s| matches!(&s.action, Action::Unavailable(m) if m.contains("downgrade"))), "{steps:?}");
+        fs::remove_dir_all(&t).unwrap();
     }
 }
 

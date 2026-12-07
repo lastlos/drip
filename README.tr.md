@@ -61,10 +61,20 @@ DRIP eksik olanı bulur. Programı çalıştırmadan dosyalarını okur ya da ç
 
 ```sh
 mkdir -p ~/.local/bin
-ln -s "$PWD/DRIP-0.1.0-x86_64.AppImage" ~/.local/bin/drip
+ln -s "$PWD/DRIP-0.2.0-x86_64.AppImage" ~/.local/bin/drip
 ```
 
 > AppImage'lar FUSE 2 ister. Dosya açılmazsa `libfuse2` (Debian/Ubuntu) ya da `fuse2` (Arch/Fedora) paketini kur. FUSE olmadan da çalıştırabilirsin: `./DRIP-*.AppImage --appimage-extract-and-run`.
+
+### Arch Linux
+
+DRIP henüz AUR'da yok. O zamana kadar paketi bu depodaki tariften derleyebilirsin:
+
+```sh
+git clone https://github.com/lastlos/drip.git
+cd drip/packaging/aur
+makepkg -si
+```
 
 ### Kaynaktan derleme
 
@@ -106,6 +116,8 @@ Diğer sayfalar:
 - **Settings:** yedek klasörü, saklanacak yedek sayısı, indirme önbelleği, otomatik tarama, koyu tema.
 
 Üst çubuktaki terminal düğmesi, kurulumun çıktısını olduğu gibi gösterir.
+
+Arayüz İngilizce, Türkçe ve Rusça. Sistem dilini izler; **Settings → Language** (Ayarlar → Dil) ya da `drip config language tr` ile değiştirebilirsin. Tarama ayrıntıları ve kurulum çıktısı İngilizce kalır.
 
 ## Komut satırı
 

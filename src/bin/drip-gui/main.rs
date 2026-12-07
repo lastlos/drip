@@ -11,8 +11,11 @@
 //!   DEPFINDER_GUI_PREFIX=<prefix>   tarama için prefix
 //!   DEPFINDER_GUI_AUTO=plan|install tarama bitince "Install"a bas (install: onayla da)
 //!   DEPFINDER_GUI_THEME=light|dark   ayardaki temayı geçersiz kılar
+//!   DEPFINDER_GUI_LANG=en|tr|ru      ayardaki dili geçersiz kılar
 //!   DEPFINDER_GUI_TERMINAL=1         terminal paneli açık başlar
 //!   DEPFINDER_GUI_SIZE=1800x1000     pencere boyutu
+
+mod i18n;
 
 use drip::install::{self, Action};
 use drip::prefix::Prefix;
@@ -22,6 +25,7 @@ use drip::config::Config;
 use drip::{backup, runner, target};
 use eframe::egui::{self, Color32, CornerRadius, FontFamily, FontId, Margin, RichText, Stroke, Vec2};
 use egui_phosphor::regular as icon;
+use i18n::{t, tf};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
@@ -209,7 +213,8 @@ fn apply_theme(ctx: &egui::Context, dark: bool) {
         v.faint_bg_color = p.hover;
         v.override_text_color = Some(p.ink);
         v.selection.bg_fill = p.wine.gamma_multiply(0.35);
-        v.selection.stroke = Stroke::new(1.0, p.ink);
+        // odaktaki metin alanı: şarap kırmızısı kenar
+        v.selection.stroke = Stroke::new(2.0, p.wine);
         v.hyperlink_color = p.wine_text;
         v.slider_trailing_fill = true;
         for w in [&mut v.widgets.noninteractive, &mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open] {
@@ -220,7 +225,8 @@ fn apply_theme(ctx: &egui::Context, dark: bool) {
         v.widgets.noninteractive.bg_fill = p.bg;
         v.widgets.inactive.weak_bg_fill = p.bg;
         v.widgets.inactive.bg_fill = p.bg;
-        v.widgets.inactive.bg_stroke = Stroke::new(1.5, p.muted);
+        // metin alanları ve onay kutuları düğmelerle aynı kalın, koyu kenarı taşısın
+        v.widgets.inactive.bg_stroke = Stroke::new(2.0, p.ink);
         v.widgets.hovered.weak_bg_fill = p.hover;
         v.widgets.hovered.bg_fill = p.hover;
         v.widgets.hovered.bg_stroke = Stroke::new(2.0, p.ink);
@@ -287,7 +293,14 @@ fn card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
 
 /// Durum etiketi: kutusuz, kalın renkli yazı.
 fn pill(ui: &mut egui::Ui, text: &str, color: Color32) {
-    ui.label(job(text, 13.0, color, bold()));
+    ui.label(job(&tl(text), 13.0, color, bold()));
+}
+
+/// Başında ikon olabilen metni çevirir: "✓  All good" → "✓  Sorun yok".
+fn tl(text: &str) -> String {
+    let rest = text.trim_start_matches(|c: char| is_icon(c) || c == ' ');
+    let head = &text[..text.len() - rest.len()];
+    format!("{head}{}", t(rest))
 }
 
 /// Düğme yazısı: ikonlar atılır (Swiss konseptte düğmeler yalnızca yazı).
@@ -303,13 +316,13 @@ const CONTROL_H: f32 = 42.0;
 fn text_field(ui: &mut egui::Ui, buf: &mut String, hint: &str, width: f32) -> egui::Response {
     ui.add_sized(
         Vec2::new(width, CONTROL_H),
-        egui::TextEdit::singleline(buf).hint_text(hint).align(egui::Align2::LEFT_CENTER).margin(Margin::symmetric(12, 0)),
+        egui::TextEdit::singleline(buf).hint_text(t(hint)).align(egui::Align2::LEFT_CENTER).margin(Margin::symmetric(12, 0)),
     )
 }
 
 fn flat_button(ui: &mut egui::Ui, enabled: bool, text: String, filled: bool) -> egui::Response {
     let p = pal();
-    let text = button_text(text);
+    let text = t(&button_text(text)).to_string();
     let col = match (filled, enabled) {
         (true, _) => LIGHT.bg,
         (false, true) => p.ink,
@@ -350,22 +363,22 @@ fn secondary(ui: &mut egui::Ui, enabled: bool, text: impl Into<String>) -> egui:
 }
 
 fn title(ui: &mut egui::Ui, text: &str, subtitle: &str) {
-    ui.label(RichText::new(text).heading());
+    ui.label(RichText::new(t(text)).heading());
     if !subtitle.is_empty() {
-        ui.label(RichText::new(subtitle).color(pal().muted));
+        ui.label(RichText::new(t(subtitle)).color(pal().muted));
     }
     ui.add_space(14.0);
 }
 
 fn muted(ui: &mut egui::Ui, text: impl Into<String>) -> egui::Response {
-    ui.label(job(&text.into(), 14.0, pal().muted, FontFamily::Proportional))
+    ui.label(job(&tl(&text.into()), 14.0, pal().muted, FontFamily::Proportional))
 }
 
 fn empty_state(ui: &mut egui::Ui, _icon_char: &str, head: &str, hint: &str) {
     ui.add_space(40.0);
-    ui.label(RichText::new(head).size(24.0).family(bold()));
+    ui.label(RichText::new(t(head)).size(24.0).family(bold()));
     ui.add_space(4.0);
-    ui.label(RichText::new(hint).color(pal().muted));
+    ui.label(RichText::new(t(hint)).color(pal().muted));
 }
 
 /// Durum bildirimi: hafif renkli zemin, kalın başlık, soluk açıklama.
@@ -376,9 +389,9 @@ fn banner(ui: &mut egui::Ui, color: Color32, icon_char: &str, head: &str, body: 
             ui.label(glyph(icon_char, 22.0, color));
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
-                ui.label(RichText::new(head).size(17.0).family(bold()).color(color));
+                ui.label(RichText::new(t(head)).size(17.0).family(bold()).color(color));
                 if !body.is_empty() {
-                    ui.label(RichText::new(body).color(pal().muted));
+                    ui.label(RichText::new(t(body)).color(pal().muted));
                 }
             });
         });
@@ -412,16 +425,23 @@ struct ScanView {
     selected: Vec<(&'static str, bool)>,
 }
 
+/// Onay penceresindeki plan: adımlar ve (kurulumu engellemeyen) uyarı.
+#[derive(Clone)]
+struct PlanText {
+    steps: Vec<String>,
+    warning: Option<String>,
+}
+
 enum Msg {
     Scanned { key: String, result: Result<Box<ScanView>, String> },
-    Plan(Result<Vec<String>, String>),
+    Plan(Result<PlanText, String>),
     Log(String),
     JobDone { ok: bool },
 }
 
 #[derive(Clone)]
 enum Confirm {
-    Install { args: Vec<String>, plan: Option<Result<Vec<String>, String>>, busy: Vec<String> },
+    Install { args: Vec<String>, plan: Option<Result<PlanText, String>>, busy: Vec<String> },
     Restore { name: String, prefix: PathBuf },
     FixLast,
 }
@@ -490,6 +510,7 @@ impl App {
             _ => settings.dark_theme,
         };
         apply_theme(ctx, dark);
+        i18n::set(&std::env::var("DEPFINDER_GUI_LANG").unwrap_or_else(|_| settings.language.clone()));
         let (tx, rx) = channel();
         let mut app = App {
             tx,
@@ -526,8 +547,8 @@ impl App {
             screenshot: std::env::var_os("DEPFINDER_GUI_SCREENSHOT").map(PathBuf::from),
             frames: 0,
             auto_click: std::env::var("DEPFINDER_GUI_AUTO").ok(),
-            logo_light: load_png(ctx, "logo-light", include_bytes!("../../assets/drip-wordmark.png")),
-            logo_dark: load_png(ctx, "logo-dark", include_bytes!("../../assets/drip-wordmark-dark.png")),
+            logo_light: load_png(ctx, "logo-light", include_bytes!("../../../assets/drip-wordmark.png")),
+            logo_dark: load_png(ctx, "logo-dark", include_bytes!("../../../assets/drip-wordmark-dark.png")),
         };
         app.page = match std::env::var("DEPFINDER_GUI_TAB").as_deref() {
             Ok("scan") => Page::Scan,
@@ -629,21 +650,25 @@ impl App {
         let tx = self.tx.clone();
         let ctx = self.ctx.clone();
         std::thread::spawn(move || {
-            let res = (|| -> Result<Vec<String>, String> {
+            let res = (|| -> Result<PlanText, String> {
                 let comps: Vec<_> = ids.iter().filter_map(|id| drip::rules::find_component(id)).collect();
                 let needs = comps.iter().any(|c| matches!(c.installer, drip::rules::Installer::Winetricks(_)));
                 let verbs = if needs { install::winetricks_verbs().map_err(|e| format!("{e:#}"))? } else { Default::default() };
                 let pfx = Prefix::new(&prefix);
-                let src = if wine.is_some() { "wine of the running process" } else { "" };
+                let src = if wine.is_some() { "the Wine this program runs with" } else { "" };
                 let runner = install::choose_runner(&prefix, wine, src).map_err(|e| format!("{e:#}"))?;
                 let steps = install::plan(&comps, &pfx, &verbs, &runner);
-                Ok(steps
-                    .iter()
-                    .map(|s| match s.action {
-                        Action::DisableEdgeUpdate => glyphs(&s.describe()),
-                        _ => format!("{}  —  {}", s.component.name, glyphs(&s.describe())),
-                    })
-                    .collect())
+                let runnable = steps.iter().any(|s| !matches!(s.action, Action::Unavailable(_)));
+                Ok(PlanText {
+                    steps: steps
+                        .iter()
+                        .map(|s| match s.action {
+                            Action::DisableEdgeUpdate => glyphs(&s.describe()),
+                            _ => format!("{}  —  {}", s.component.name, glyphs(&s.describe())),
+                        })
+                        .collect(),
+                    warning: install::plan_warning(&runner, &pfx).filter(|_| runnable),
+                })
             })();
             let _ = tx.send(Msg::Plan(res));
             ctx.request_repaint();
@@ -771,7 +796,7 @@ impl App {
             (icon::X, "Close", true, egui::ViewportCommand::Close),
             (
                 if maximized { icon::CORNERS_IN } else { icon::SQUARE },
-                if maximized { "Restore" } else { "Maximize" },
+                if maximized { "Restore size" } else { "Maximize" },
                 false,
                 egui::ViewportCommand::Maximized(!maximized),
             ),
@@ -782,7 +807,7 @@ impl App {
                 egui::pos2(corner - WIN_BUTTON.x * (i as f32 + 1.0), full.top() - HEADER_TOP),
                 WIN_BUTTON,
             );
-            if win_button_at(ui, rect, g, close).on_hover_text(tip).clicked() {
+            if win_button_at(ui, rect, g, close).on_hover_text(t(tip)).clicked() {
                 ctx.send_viewport_cmd(cmd);
             }
         }
@@ -803,7 +828,7 @@ impl App {
             for (page, label, badge) in items {
                 let on = self.page == page;
                 let col = if on { p.ink } else { p.muted };
-                let mut j = job(label, 15.0, col, if on { bold() } else { FontFamily::Proportional });
+                let mut j = job(t(label), 15.0, col, if on { bold() } else { FontFamily::Proportional });
                 if let Some((n, c)) = badge
                     && n > 0
                 {
@@ -826,20 +851,32 @@ impl App {
                 ui.spacing_mut().item_spacing.x = 2.0;
                 let dark = DARK_THEME.load(Ordering::Relaxed);
                 let (g, tip) = if dark { (icon::SUN, "Light theme") } else { (icon::MOON, "Dark theme") };
-                if win_button(ui, g, false).on_hover_text(tip).clicked() {
+                if win_button(ui, g, false).on_hover_text(t(tip)).clicked() {
                     self.set_theme(!dark);
                 }
                 let tip = if self.terminal_open { "Hide terminal" } else { "Show terminal" };
-                if win_button(ui, icon::TERMINAL_WINDOW, false).on_hover_text(tip).clicked() {
+                if win_button(ui, icon::TERMINAL_WINDOW, false).on_hover_text(t(tip)).clicked() {
                     self.terminal_open = !self.terminal_open;
                 }
                 if self.job_running {
                     ui.add_space(8.0);
-                    ui.label(RichText::new(&self.job_title).size(13.0).color(p.muted));
+                    ui.label(RichText::new(t(&self.job_title)).size(13.0).color(p.muted));
                     ui.add(egui::Spinner::new().size(14.0).color(p.wine));
                 }
             });
         });
+    }
+
+    /// Dili hemen uygular ve yalnızca `language` anahtarını kaydeder (tema gibi).
+    fn set_language(&mut self, code: &str) {
+        i18n::set(code);
+        self.settings.language = code.to_string();
+        self.settings_saved.language = code.to_string();
+        let mut on_disk = Config::load();
+        on_disk.language = code.to_string();
+        if let Err(e) = on_disk.save() {
+            self.settings_msg = Some(Err(format!("{e:#}")));
+        }
     }
 
     fn set_theme(&mut self, dark: bool) {
@@ -860,7 +897,7 @@ impl App {
         ui.horizontal(|ui| {
             ui.vertical(|ui| title(ui, "Running apps", "Every Windows program started through Wine or Proton is scanned automatically."));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
-                ui.checkbox(&mut self.show_system, "Show Wine services");
+                ui.checkbox(&mut self.show_system, t("Show Wine services"));
             });
         });
         let procs: Vec<WineProcess> = self.procs.iter().filter(|p| self.show_system || !is_system(p)).cloned().collect();
@@ -885,7 +922,7 @@ impl App {
                             let name = exe.rsplit(['\\', '/']).next().unwrap_or(exe);
                             ui.label(RichText::new(name).size(15.5).family(bold())).on_hover_text(exe);
                             let wine = p.wine_bin_dir.as_deref().map(wine_name).unwrap_or_else(|| "unknown Wine".into());
-                            let pfx = p.prefix.as_deref().map(|x| short_path(x, 60)).unwrap_or_else(|| "prefix not found".into());
+                            let pfx = p.prefix.as_deref().map(|x| short_path(x, 60)).unwrap_or_else(|| t("prefix not found").into());
                             ui.label(RichText::new(format!("PID {}  ·  {wine}  ·  {pfx}", p.pid)).size(12.5).color(pal().muted));
                         });
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| match self.auto.get(&p.pid) {
@@ -907,14 +944,14 @@ impl App {
                                     open = Some(p.pid);
                                 }
                                 if *required > 0 {
-                                    pill(ui, &format!("{required} required"), pal().wine_text);
+                                    pill(ui, &tf("{} required", &[&required]), pal().wine_text);
                                 }
                                 if missing > required {
-                                    pill(ui, &format!("{} optional", missing - required), pal().warn);
+                                    pill(ui, &tf("{} optional", &[&(missing - required)]), pal().warn);
                                 }
                             }
                             Some(AutoScan::Failed(e)) => {
-                                ui.label(RichText::new("could not scan").color(pal().muted)).on_hover_text(e);
+                                ui.label(RichText::new(t("could not scan")).color(pal().muted)).on_hover_text(e);
                             }
                         });
                     });
@@ -949,8 +986,8 @@ impl App {
         let top = (ui.available_height() * 0.16).max(20.0);
         column(ui, 640.0, |ui| {
             ui.add_space(top);
-            ui.label(RichText::new("Scan a Windows program").heading());
-            ui.label(RichText::new("DRIP reads the program's files without running it and finds the runtimes it needs.").color(pal().muted));
+            ui.label(RichText::new(t("Scan a Windows program")).heading());
+            ui.label(RichText::new(t("DRIP reads the program's files without running it and finds the runtimes it needs.")).color(pal().muted));
             ui.add_space(22.0);
             let r = text_field(ui, &mut self.exe_input, "Path to a .exe, or the PID of a running program", ui.available_width());
             if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
@@ -971,7 +1008,7 @@ impl App {
             ui.add_space(14.0);
             let caret = if self.show_advanced { icon::CARET_DOWN } else { icon::CARET_RIGHT };
             if ui
-                .add(egui::Label::new(job(&format!("{caret}  Choose the prefix myself"), 14.0, pal().muted, FontFamily::Proportional)).sense(egui::Sense::click()))
+                .add(egui::Label::new(job(&format!("{caret}  {}", t("Choose the prefix myself")), 14.0, pal().muted, FontFamily::Proportional)).sense(egui::Sense::click()))
                 .clicked()
             {
                 self.show_advanced = !self.show_advanced;
@@ -1002,8 +1039,8 @@ impl App {
             ui.add_space(top);
             ui.add(egui::Spinner::new().size(40.0).color(pal().wine));
             ui.add_space(14.0);
-            ui.label(RichText::new(format!("Scanning {name}")).heading());
-            ui.label(RichText::new("Checking imports, runtimes and bundled installers…").color(pal().muted));
+            ui.label(RichText::new(tf("Scanning {}", &[&name])).heading());
+            ui.label(RichText::new(t("Checking imports, runtimes and bundled installers…")).color(pal().muted));
         });
     }
 
@@ -1030,7 +1067,7 @@ impl App {
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if !comps.is_empty() {
-                                let label = format!("Install {n_sel} component{}", if n_sel == 1 { "" } else { "s" });
+                                let label = if n_sel == 1 { t("Install 1 component").to_string() } else { tf("Install {} components", &[&n_sel]) };
                                 if primary(ui, n_sel > 0 && !job_running, label).clicked() {
                                     install_clicked = true;
                                 }
@@ -1068,22 +1105,26 @@ impl App {
                         ui.add_space(26.0);
                         let plural = shown != 1;
                         let (head, body) = if comps.is_empty() {
-                            (format!("{game} has everything it needs"), "Nothing to install in this prefix.".to_string())
+                            (tf("{} has everything it needs", &[&game]), t("Nothing to install in this prefix.").to_string())
                         } else if required > 0 {
                             (
-                                format!("required component{} missing", if plural { "s" } else { "" }),
-                                format!(
-                                    "{game} will most likely not start, or show a blank window, until {} installed.",
-                                    if required > 1 { "they are" } else { "it is" }
+                                t(if plural { "required components missing" } else { "required component missing" }).to_string(),
+                                tf(
+                                    if required > 1 {
+                                        "{} will most likely not start, or show a blank window, until they are installed."
+                                    } else {
+                                        "{} will most likely not start, or show a blank window, until it is installed."
+                                    },
+                                    &[&game],
                                 ),
                             )
                         } else {
                             (
-                                format!("optional component{} suggested", if plural { "s" } else { "" }),
+                                t(if plural { "optional components suggested" } else { "optional component suggested" }).to_string(),
                                 if plural {
-                                    format!("{game} starts without them; some features may need them.")
+                                    tf("{} starts without them; some features may need them.", &[&game])
                                 } else {
-                                    format!("{game} starts without it; some features may need it.")
+                                    tf("{} starts without it; some features may need it.", &[&game])
                                 },
                             )
                         };
@@ -1106,7 +1147,7 @@ impl App {
                                     match cert {
                                         Certainty::Certain => pill(ui, "Required", p.wine_text),
                                         Certainty::Likely => {
-                                            ui.label(RichText::new("Optional").size(13.0).color(p.muted));
+                                            ui.label(RichText::new(t("Optional")).size(13.0).color(p.muted));
                                         }
                                     }
                                 });
@@ -1119,7 +1160,7 @@ impl App {
                     ui.add_space(6.0);
                 }
                 ui.add_space(10.0);
-                egui::CollapsingHeader::new(RichText::new("Details").family(bold())).id_salt("details").show(ui, |ui| {
+                egui::CollapsingHeader::new(RichText::new(t("Details")).family(bold())).id_salt("details").show(ui, |ui| {
                     egui::Grid::new("meta").num_columns(2).spacing([18.0, 6.0]).show(ui, |ui| {
                         let row = |ui: &mut egui::Ui, k: &str, val: String| {
                             muted(ui, k);
@@ -1132,7 +1173,7 @@ impl App {
                             row(ui, "Found via", glyphs(n));
                         }
                         row(ui, "Installs with", glyphs(&v.runner));
-                        row(ui, "Inspected", format!("{} PE files", v.report.files_scanned));
+                        row(ui, "Inspected", tf("{} PE files", &[&v.report.files_scanned]));
                         for (c, _) in &comps {
                             row(ui, c.name, glyphs(&c.install_hint()));
                         }
@@ -1142,7 +1183,7 @@ impl App {
             let unknown: Vec<_> = v.report.findings.iter().filter(|f| f.component.is_none()).collect();
             if !unknown.is_empty() {
                 ui.add_space(8.0);
-                egui::CollapsingHeader::new(RichText::new(format!("Other findings ({})", unknown.len())).family(bold()))
+                egui::CollapsingHeader::new(RichText::new(tf("Other findings ({})", &[&unknown.len()])).family(bold()))
                     .id_salt("other")
                     .show(ui, |ui| {
                         muted(ui, "Nothing installable — a game file may be missing, or a newer Wine/Proton may be needed.");
@@ -1158,7 +1199,7 @@ impl App {
                     });
             }
             if !v.report.builtin_used.is_empty() {
-                egui::CollapsingHeader::new(RichText::new("Provided by Wine").family(bold())).id_salt("builtin").show(ui, |ui| {
+                egui::CollapsingHeader::new(RichText::new(t("Provided by Wine")).family(bold())).id_salt("builtin").show(ui, |ui| {
                     for (id, dlls) in &v.report.builtin_used {
                         let list: Vec<&str> = dlls.iter().map(String::as_str).collect();
                         ui.label(RichText::new(format!("{id}: {}", list.join(", "))).size(12.5).color(pal().muted));
@@ -1216,8 +1257,8 @@ impl App {
             if self.stage == Stage::Installing {
                 ui.add(egui::Spinner::new().size(40.0).color(p.wine));
                 ui.add_space(14.0);
-                ui.add(egui::Label::new(RichText::new(format!("Installing {names}")).heading()).wrap());
-                ui.label(RichText::new("WebView2 and .NET can take a few minutes. Keep the program closed meanwhile.").color(p.muted));
+                ui.add(egui::Label::new(RichText::new(tf("Installing {}", &[&names])).heading()).wrap());
+                ui.label(RichText::new(t("WebView2 and .NET can take a few minutes. Keep the program closed meanwhile.")).color(p.muted));
                 ui.add_space(10.0);
                 if let Some(last) = self.job_log.iter().rev().find(|l| !is_wine_debug(l) && !l.trim().is_empty()) {
                     ui.add(egui::Label::new(RichText::new(glyphs(last)).size(13.0).color(p.muted)).truncate());
@@ -1369,37 +1410,65 @@ impl App {
         let default_cache = install::default_cache_dir().map(|p| short_path(&p, 200)).unwrap_or_default();
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             card(ui, |ui| {
-                ui.label(RichText::new("Backups").size(16.0).family(bold()));
+                ui.label(RichText::new(t("Backups")).size(16.0).family(bold()));
                 muted(ui, "A copy of the prefix registry is taken before every install.");
                 ui.add_space(6.0);
                 dir_setting(ui, "Backup folder", &mut self.settings.backup_dir, &default_backups, "Choose the backup folder");
                 ui.horizontal(|ui| {
                     field_label(ui, "Keep per prefix");
-                    ui.add(egui::DragValue::new(&mut self.settings.backups_per_prefix).range(1..=100).suffix(" backups").speed(0.2));
+                    ui.add(egui::DragValue::new(&mut self.settings.backups_per_prefix).range(1..=100).suffix(t(" backups")).speed(0.2));
                 });
                 muted(ui, "Older backups of the same prefix are deleted. Backups in the previous folder stay listed.");
             });
             ui.add_space(6.0);
             card(ui, |ui| {
-                ui.label(RichText::new("Downloads").size(16.0).family(bold()));
+                ui.label(RichText::new(t("Downloads")).size(16.0).family(bold()));
                 muted(ui, "Installers (WebView2, Wine Mono …) are cached so they are not downloaded twice.");
                 ui.add_space(6.0);
                 dir_setting(ui, "Download cache", &mut self.settings.download_dir, &default_cache, "Choose the download cache folder");
             });
             ui.add_space(6.0);
             card(ui, |ui| {
-                ui.label(RichText::new("Running apps").size(16.0).family(bold()));
+                ui.label(RichText::new(t("Running apps")).size(16.0).family(bold()));
                 ui.add_space(4.0);
-                ui.checkbox(&mut self.settings.auto_scan, "Scan newly started Windows programs automatically");
+                ui.checkbox(&mut self.settings.auto_scan, t("Scan newly started Windows programs automatically"));
             });
             ui.add_space(6.0);
             card(ui, |ui| {
-                ui.label(RichText::new("Appearance").size(16.0).family(bold()));
+                ui.label(RichText::new(t("Appearance")).size(16.0).family(bold()));
                 ui.add_space(4.0);
                 let mut dark = self.settings_saved.dark_theme;
-                if ui.checkbox(&mut dark, "Dark theme (also the moon/sun button in the top bar)").changed() {
+                if ui.checkbox(&mut dark, t("Dark theme (also the moon/sun button in the top bar)")).changed() {
                     self.set_theme(dark);
                 }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    field_label(ui, "Language");
+                    let name = |code: &str| match code {
+                        "en" => "English",
+                        "tr" => "Türkçe",
+                        "ru" => "Русский",
+                        _ => t("Automatic"),
+                    };
+                    // açılır kutu yerine üst çubuktaki sekmeler gibi: seçili olan kalın + şarap kırmızısı alt çizgi
+                    let current = self.settings_saved.language.clone();
+                    ui.spacing_mut().item_spacing.x = 20.0;
+                    for code in drip::config::LANGUAGES {
+                        let on = current == *code;
+                        let p = pal();
+                        let j = job(name(code), 15.0, if on { p.ink } else { p.muted }, if on { bold() } else { FontFamily::Proportional });
+                        let r = ui.add(egui::Label::new(j).sense(egui::Sense::click()));
+                        if on {
+                            ui.painter().hline(r.rect.x_range(), r.rect.bottom() + 4.0, Stroke::new(2.0, p.wine));
+                        }
+                        if r.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if r.clicked() && !on {
+                            self.set_language(code);
+                        }
+                    }
+                });
             });
             ui.add_space(12.0);
             ui.horizontal(|ui| {
@@ -1409,7 +1478,7 @@ impl App {
                         Ok(p) => {
                             self.settings_saved = self.settings.clone();
                             self.reload_backups();
-                            Ok(format!("Saved to {}", p.display()))
+                            Ok(tf("Saved to {}", &[&p.display()]))
                         }
                         Err(e) => Err(format!("{e:#}")),
                     });
@@ -1438,20 +1507,20 @@ impl App {
     fn ui_terminal(&mut self, ui: &mut egui::Ui) {
         let white = Color32::WHITE;
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Terminal").monospace().color(white));
+            ui.label(RichText::new(t("Terminal")).monospace().color(white));
             if self.job_running {
                 ui.add(egui::Spinner::new().size(12.0).color(white));
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.add(egui::Button::new(glyph(icon::X, 15.0, white)).frame(false)).on_hover_text("Hide terminal").clicked() {
+                if ui.add(egui::Button::new(glyph(icon::X, 15.0, white)).frame(false)).on_hover_text(t("Hide terminal")).clicked() {
                     self.terminal_open = false;
                 }
-                ui.checkbox(&mut self.show_wine_debug, RichText::new("Wine debug output").monospace().color(white));
+                ui.checkbox(&mut self.show_wine_debug, RichText::new(t("Wine debug output")).monospace().color(white));
             });
         });
         egui::ScrollArea::vertical().stick_to_bottom(true).auto_shrink([false, false]).show(ui, |ui| {
             if self.job_log.is_empty() {
-                ui.label(RichText::new("Nothing has run yet.").monospace().color(Color32::GRAY));
+                ui.label(RichText::new(t("Nothing has run yet.")).monospace().color(Color32::GRAY));
             }
             for l in &self.job_log {
                 if !self.show_wine_debug && is_wine_debug(l) {
@@ -1472,7 +1541,7 @@ impl App {
                 ui.set_width(600.0);
                 match &c {
                     Confirm::Install { args, plan, busy } => {
-                        ui.label(RichText::new("Install plan").heading());
+                        ui.label(RichText::new(t("Install plan")).heading());
                         muted(ui, "Review what will be changed in this prefix.");
                         ui.add_space(8.0);
                         match plan {
@@ -1483,15 +1552,19 @@ impl App {
                                 });
                             }
                             Some(Err(e)) => banner(ui, pal().wine_text, icon::X_CIRCLE, "Could not prepare a plan", &glyphs(e)),
-                            Some(Ok(steps)) if steps.is_empty() => {
+                            Some(Ok(p)) if p.steps.is_empty() => {
                                 banner(ui, pal().ok, icon::CHECK_CIRCLE, "Nothing left to install", "Everything selected is already present.");
                             }
-                            Some(Ok(steps)) => {
-                                for (i, s) in steps.iter().enumerate() {
+                            Some(Ok(p)) => {
+                                for (i, s) in p.steps.iter().enumerate() {
                                     ui.horizontal_wrapped(|ui| {
                                         ui.label(RichText::new((i + 1).to_string()).size(15.0).color(pal().wine_text).family(bold()));
                                         ui.label(RichText::new(s).color(if is_blocked(s) { pal().wine_text } else { pal().ink }));
                                     });
+                                }
+                                if let Some(w) = &p.warning {
+                                    ui.add_space(6.0);
+                                    banner(ui, pal().warn, icon::WARNING, "This Wine will update the prefix", w);
                                 }
                             }
                         }
@@ -1502,14 +1575,14 @@ impl App {
                                 pal().warn,
                                 icon::WARNING,
                                 "Programs are running in this prefix",
-                                &format!("Close them before installing:\n{}", busy.join("\n")),
+                                &tf("Close them before installing:\n{}", &[&busy.join("\n")]),
                             );
                         }
                         ui.add_space(6.0);
-                        muted(ui, format!("{}  The registry is backed up first; restore it any time from Backups.", icon::SHIELD_CHECK));
+                        muted(ui, format!("{}  {}", icon::SHIELD_CHECK, t("The registry is backed up first; restore it any time from Backups.")));
                         ui.add_space(12.0);
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let ready = matches!(plan, Some(Ok(s)) if s.iter().any(|x| !is_blocked(x)));
+                            let ready = matches!(plan, Some(Ok(p)) if p.steps.iter().any(|x| !is_blocked(x)));
                             if ready && self.auto_click.as_deref() == Some("install") {
                                 self.auto_click = None;
                                 run = Some(("Installing".into(), args.clone()));
@@ -1523,12 +1596,12 @@ impl App {
                         });
                     }
                     Confirm::Restore { name, prefix } => {
-                        ui.label(RichText::new("Restore backup").heading());
+                        ui.label(RichText::new(t("Restore backup")).heading());
                         ui.add_space(6.0);
-                        muted(ui, format!("Backup  {name}"));
-                        muted(ui, format!("Prefix  {}", prefix.display()));
+                        muted(ui, tf("Backup  {}", &[&name]));
+                        muted(ui, tf("Prefix  {}", &[&prefix.display()]));
                         ui.add_space(6.0);
-                        ui.label("system.reg, user.reg and userdef.reg go back to the saved state.");
+                        ui.label(t("system.reg, user.reg and userdef.reg go back to the saved state."));
                         muted(ui, "Installed files are kept. Refused while a program runs in the prefix.");
                         ui.add_space(12.0);
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1541,10 +1614,10 @@ impl App {
                         });
                     }
                     Confirm::FixLast => {
-                        ui.label(RichText::new("Install from last run").heading());
+                        ui.label(RichText::new(t("Install from last run")).heading());
                         ui.add_space(6.0);
-                        ui.label("Everything the last `drip run` found missing is installed into that run's prefix.");
-                        muted(ui, format!("{}  The registry is backed up first.", icon::SHIELD_CHECK));
+                        ui.label(t("Everything the last `drip run` found missing is installed into that run's prefix."));
+                        muted(ui, format!("{}  {}", icon::SHIELD_CHECK, t("The registry is backed up first.")));
                         ui.add_space(12.0);
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if primary(ui, true, format!("{}  Install", icon::DOWNLOAD_SIMPLE)).clicked() {
@@ -1721,7 +1794,7 @@ fn window_frame(ctx: &egui::Context) {
 fn field_label(ui: &mut egui::Ui, text: &str) {
     ui.allocate_ui_with_layout(Vec2::new(130.0, CONTROL_H), egui::Layout::left_to_right(egui::Align::Center), |ui| {
         ui.set_min_width(130.0);
-        ui.label(RichText::new(text).color(pal().muted));
+        ui.label(RichText::new(t(text)).color(pal().muted));
     });
 }
 
@@ -1739,7 +1812,7 @@ fn dir_setting(ui: &mut egui::Ui, label: &str, value: &mut Option<PathBuf>, defa
             {
                 *value = Some(PathBuf::from(p));
             }
-            if text_field(ui, &mut text, &format!("default: {default}"), ui.available_width()).changed() {
+            if text_field(ui, &mut text, &tf("default: {}", &[&default]), ui.available_width()).changed() {
                 *value = (!text.trim().is_empty()).then(|| PathBuf::from(text.trim()));
             }
         });
@@ -1761,7 +1834,7 @@ fn main() -> eframe::Result {
             .with_decorations(false)
             .with_app_id("drip")
             .with_icon(std::sync::Arc::new(
-                eframe::icon_data::from_png_bytes(include_bytes!("../../assets/drip-icon-256.png")).unwrap_or_default(),
+                eframe::icon_data::from_png_bytes(include_bytes!("../../../assets/drip-icon-256.png")).unwrap_or_default(),
             ))
             .with_inner_size(gui_size())
             .with_min_inner_size([820.0, 540.0]),
@@ -1830,7 +1903,7 @@ fn cli_path() -> PathBuf {
 
 fn pick_file(title: &str, file: bool) -> Option<String> {
     let mut c = Command::new("zenity");
-    c.args(["--file-selection", "--title", title]);
+    c.args(["--file-selection", "--title", t(title)]);
     if file {
         c.args(["--file-filter", "Windows programs | *.exe *.EXE", "--file-filter", "All files | *"]);
     } else {
@@ -1884,7 +1957,7 @@ fn wine_name(dir: &Path) -> String {
             }
     }
     if dir.starts_with("/usr") {
-        return "System Wine".into();
+        return t("System Wine").into();
     }
     short_path(dir, 30)
 }

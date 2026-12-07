@@ -61,10 +61,20 @@ If you want the `drip` command in your terminal, link it:
 
 ```sh
 mkdir -p ~/.local/bin
-ln -s "$PWD/DRIP-0.1.0-x86_64.AppImage" ~/.local/bin/drip
+ln -s "$PWD/DRIP-0.2.0-x86_64.AppImage" ~/.local/bin/drip
 ```
 
 > AppImages need FUSE 2. If the file does not start, install `libfuse2` (Debian/Ubuntu) or `fuse2` (Arch/Fedora). You can also run it without FUSE: `./DRIP-*.AppImage --appimage-extract-and-run`.
+
+### Arch Linux
+
+DRIP is not in the AUR yet. Until it is, build the package from the recipe in this repository:
+
+```sh
+git clone https://github.com/lastlos/drip.git
+cd drip/packaging/aur
+makepkg -si
+```
 
 ### From source
 
@@ -106,6 +116,8 @@ The other pages:
 - **Settings:** backup folder, how many backups to keep, download cache, automatic scanning, dark theme.
 
 The terminal button in the top bar shows the installer output exactly as it is printed.
+
+The app is available in English, Turkish and Russian. It follows your system language; change it under **Settings → Language** or with `drip config language tr`. Scan details and installer output stay in English.
 
 ## Command line
 

@@ -18,11 +18,16 @@ pub struct Config {
     pub auto_scan: bool,
     /// GUI: koyu tema (varsayılan açık/bej)
     pub dark_theme: bool,
+    /// GUI dili: auto (LANG'den) | en | tr | ru
+    pub language: String,
 }
+
+/// GUI'nin desteklediği diller (`language` ayarının geçerli değerleri)
+pub const LANGUAGES: &[&str] = &["auto", "en", "tr", "ru"];
 
 impl Default for Config {
     fn default() -> Self {
-        Config { backup_dir: None, backups_per_prefix: DEFAULT_BACKUPS_PER_PREFIX, download_dir: None, auto_scan: true, dark_theme: false }
+        Config { backup_dir: None, backups_per_prefix: DEFAULT_BACKUPS_PER_PREFIX, download_dir: None, auto_scan: true, dark_theme: false, language: "auto".into() }
     }
 }
 
@@ -33,6 +38,7 @@ pub const KEYS: &[(&str, &str)] = &[
     ("download_dir", "cache for downloaded installers (empty = default)"),
     ("auto_scan", "GUI: scan newly started Windows programs automatically (true/false)"),
     ("dark_theme", "GUI: use the dark theme (true/false)"),
+    ("language", "GUI: interface language (auto, en, tr, ru)"),
 ];
 
 pub fn config_path() -> Option<PathBuf> {
@@ -88,6 +94,7 @@ impl Config {
             "download_dir" => path(&self.download_dir),
             "auto_scan" => self.auto_scan.to_string(),
             "dark_theme" => self.dark_theme.to_string(),
+            "language" => self.language.clone(),
             _ => return None,
         })
     }
@@ -106,6 +113,12 @@ impl Config {
             }
             "auto_scan" => self.auto_scan = parse_bool(key, value)?,
             "dark_theme" => self.dark_theme = parse_bool(key, value)?,
+            "language" => {
+                if !LANGUAGES.contains(&value) {
+                    bail!("language must be one of: {}", LANGUAGES.join(", "));
+                }
+                self.language = value.to_string();
+            }
             _ => {
                 let keys: Vec<&str> = KEYS.iter().map(|k| k.0).collect();
                 bail!("unknown setting '{key}' (known: {})", keys.join(", "));
@@ -151,6 +164,8 @@ mod tests {
         c.set("auto_scan", "false").unwrap();
         c.set("dark_theme", "true").unwrap();
         assert!(c.set("dark_theme", "maybe").is_err());
+        c.set("language", "tr").unwrap();
+        assert!(c.set("language", "de").is_err());
         assert!(c.set("backups_per_prefix", "0").is_err());
         assert!(c.set("nope", "x").is_err());
         c.save_to(&path).unwrap();

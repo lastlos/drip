@@ -489,6 +489,11 @@ fn cmd_fix(a: FixArgs) -> anyhow::Result<bool> {
         }
     }
     let runnable: Vec<_> = steps.iter().filter(|s| !matches!(s.action, Action::Unavailable(_))).collect();
+    if !runnable.is_empty()
+        && let Some(w) = install::plan_warning(&runner, &prefix)
+    {
+        println!("\nWARNING: {w}");
+    }
     if runnable.is_empty() {
         println!("\nNo step can be installed.");
         return Ok(false);

@@ -1,6 +1,6 @@
 [package]
 name = "drip"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.88"
 description = "Finds and installs missing runtimes for Windows programs under Wine/Proton"
@@ -28,5 +28,5 @@ path = "src/main.rs"
 
 [[bin]]
 name = "drip-gui"
-path = "src/bin/drip-gui.rs"
+path = "src/bin/drip-gui/main.rs"
 required-features = ["gui"]

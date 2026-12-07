@@ -405,15 +405,8 @@ fn check_runtimeconfig(rep: &mut ScanReport, prefix: &Prefix, exe: &Path, is_64:
         if ok {
             continue;
         }
-        let desktop = name == "Microsoft.WindowsDesktop.App";
-        let id = match (major, desktop) {
-            (3, false) => "dotnetcore3".to_string(),
-            (3, true) => "dotnetcoredesktop3".to_string(),
-            (m, false) => format!("dotnet{m}"),
-            (m, true) => format!("dotnetdesktop{m}"),
-        };
         rep.push(
-            rules::find_component(&id),
+            rules::dotnet_framework_component(name, major),
             Certainty::Certain,
             format!("{} wants {name} {version}, the prefix has no {major}.x", file_name(&cfg)),
         );

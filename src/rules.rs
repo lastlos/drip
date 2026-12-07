@@ -74,6 +74,19 @@ pub fn find_component(id: &str) -> Option<&'static Component> {
     COMPONENTS.iter().find(|c| c.id == id)
 }
 
+/// .NET (Core) paylaşılan çerçevesi + ana sürüm → winetricks bileşeni (yoksa None).
+/// Microsoft.NETCore.App → dotnetN, Microsoft.WindowsDesktop.App → dotnetdesktopN (3 için dotnetcore*3).
+pub fn dotnet_framework_component(framework: &str, major: u32) -> Option<&'static Component> {
+    let id = match (framework, major) {
+        ("Microsoft.NETCore.App", 3) => "dotnetcore3".to_string(),
+        ("Microsoft.WindowsDesktop.App", 3) => "dotnetcoredesktop3".to_string(),
+        ("Microsoft.NETCore.App", m) => format!("dotnet{m}"),
+        ("Microsoft.WindowsDesktop.App", m) => format!("dotnetdesktop{m}"),
+        _ => return None,
+    };
+    find_component(&id)
+}
+
 pub fn component(id: &str) -> &'static Component {
     COMPONENTS
         .iter()

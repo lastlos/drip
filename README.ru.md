@@ -61,10 +61,20 @@ DRIP находит, чего не хватает. Он читает файлы 
 
 ```sh
 mkdir -p ~/.local/bin
-ln -s "$PWD/DRIP-0.1.0-x86_64.AppImage" ~/.local/bin/drip
+ln -s "$PWD/DRIP-0.2.0-x86_64.AppImage" ~/.local/bin/drip
 ```
 
 > AppImage требует FUSE 2. Если файл не запускается, установите `libfuse2` (Debian/Ubuntu) или `fuse2` (Arch/Fedora). Можно запустить и без FUSE: `./DRIP-*.AppImage --appimage-extract-and-run`.
+
+### Arch Linux
+
+В AUR пакета DRIP пока нет. До тех пор соберите пакет по рецепту из этого репозитория:
+
+```sh
+git clone https://github.com/lastlos/drip.git
+cd drip/packaging/aur
+makepkg -si
+```
 
 ### Сборка из исходников
 
@@ -106,6 +116,8 @@ install -Dm755 target/release/drip-gui ~/.local/bin/drip-gui   # оба файл
 - **Settings:** папка резервных копий, сколько копий хранить, кэш загрузок, автоматическое сканирование, тёмная тема.
 
 Кнопка терминала на верхней панели показывает вывод установщиков в исходном виде.
+
+Интерфейс доступен на английском, турецком и русском. Он следует языку системы; сменить язык можно в **Settings → Language** (Настройки → Язык) или командой `drip config language ru`. Подробности проверки и вывод установщиков остаются на английском.
 
 ## Командная строка
 
