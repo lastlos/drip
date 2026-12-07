@@ -1,0 +1,166 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/drip-wordmark-dark.png">
+    <img src="assets/drip-wordmark.png" alt="DRIP" height="96">
+  </picture>
+</p>
+
+<p align="center"><b>DRIP Repairs Incomplete Prefixes</b></p>
+
+<p align="center">
+  <b>English</b> · <a href="README.tr.md">Türkçe</a> · <a href="README.ru.md">Русский</a>
+</p>
+
+A Windows game or app under Wine or Proton opens to a black screen, a blank window or an error dialog. Often the cause is a missing runtime, such as WebView2, Visual C++, .NET or d3dx9.
+
+DRIP finds the missing runtime. It reads the program's files without running it, or watches its error output while it runs. It also finds the program's Wine prefix and the Wine or Proton build that created that prefix. You confirm the plan, and DRIP installs the runtime with that same build.
+
+<p align="center"><img src="docs/screenshots/results.png" alt="Scan result: one required component missing" width="760"></p>
+
+## Features
+
+- **Static scan.** DRIP reads the program's files without running it. It checks the import tables (including delay-loaded DLLs) and compares them against what the prefix really provides. It also detects:
+  - .NET Framework and .NET Core
+  - WebView2, including statically linked loaders
+  - XNA
+  - Unity plugins
+  - installers that ship with the game
+- **Log analysis.** DRIP turns these traces in a Wine/Proton log into components:
+  - `not found` DLLs
+  - unimplemented functions
+  - the text of error dialogs
+- **Run wrapper.** `drip run -- %command%` watches a game launched from Steam, Lutris or Heroic and reports what is missing when the game exits.
+- **The right Wine.** DRIP always installs with the Wine or Proton that created the prefix. It reads that from:
+  - Proton `config_info` (Steam and umu)
+  - Bottles
+  - Heroic
+  - Lutris
+- **Safe by default.** DRIP shows the plan and asks before changing anything. It backs up the registry before every install, and you can roll back with one click.
+- **Running apps.** Every Windows program started through Wine is scanned automatically.
+- **WebView2 done right.** DRIP picks a WebView2 version that works with your Wine, and it never downgrades a profile. A downgrade would make WebView2 delete the app's saved data.
+
+| | |
+|---|---|
+| ![Scan](docs/screenshots/scan.png) | ![Install plan](docs/screenshots/install-plan.png) |
+| ![Dark theme](docs/screenshots/results-dark.png) | ![Settings](docs/screenshots/settings.png) |
+
+## Install
+
+### AppImage (recommended)
+
+1. Download `DRIP-<version>-x86_64.AppImage` from the [releases page](https://github.com/lastlos/drip/releases).
+2. Make it executable and start it:
+
+   ```sh
+   chmod +x DRIP-*-x86_64.AppImage
+   ./DRIP-*-x86_64.AppImage                 # opens the app
+   ./DRIP-*-x86_64.AppImage scan game.exe   # with arguments it works as the `drip` command
+   ```
+
+If you want the `drip` command in your terminal, link it:
+
+```sh
+mkdir -p ~/.local/bin
+ln -s "$PWD/DRIP-0.1.0-x86_64.AppImage" ~/.local/bin/drip
+```
+
+> AppImages need FUSE 2. If the file does not start, install `libfuse2` (Debian/Ubuntu) or `fuse2` (Arch/Fedora). You can also run it without FUSE: `./DRIP-*.AppImage --appimage-extract-and-run`.
+
+### From source
+
+You need Rust 1.88 or newer.
+
+```sh
+git clone https://github.com/lastlos/drip.git
+cd drip
+cargo build --release --features gui
+install -Dm755 target/release/drip     ~/.local/bin/drip
+install -Dm755 target/release/drip-gui ~/.local/bin/drip-gui   # keep both in the same folder
+```
+
+To build the AppImage yourself, put [appimagetool](https://github.com/AppImage/appimagetool) on your `PATH` and run `packaging/build-appimage.sh`. The file is written to `dist/`.
+
+### What else you need
+
+| Package | Used for |
+|---|---|
+| `wine` (or Proton through Steam, Lutris, Heroic or Bottles) | running the installers |
+| `winetricks` | most components (Visual C++, DirectX, .NET …) |
+| `protontricks` | installing into Steam (Proton) prefixes |
+| `zenity` | the *Browse…* file dialogs in the app |
+| `notify-send` (libnotify) | desktop notifications from `drip run` when no terminal is open |
+
+WebView2 and Wine Mono do not need winetricks. DRIP downloads them itself and keeps them in a cache.
+
+## Using the app
+
+1. Open **Scan & fix**. Enter the path to the game's `.exe`, or the PID of a running program, and press **Scan**.
+2. DRIP finds the prefix by itself. If it is not sure, it stops and asks. You can always set the prefix with **Choose the prefix myself**.
+3. Check the result: **Required** components keep the program from starting, **Optional** ones only matter for some features.
+4. Press **Install**. DRIP shows the plan, backs up the registry, installs the components and checks the result.
+
+The other pages:
+- **Running:** Windows programs that are running right now, each scanned automatically.
+- **Backups:** registry backups, which you can restore here.
+- **Last run:** the report from the last `drip run`.
+- **Settings:** backup folder, how many backups to keep, download cache, automatic scanning, dark theme.
+
+The terminal button in the top bar shows the installer output exactly as it is printed.
+
+## Command line
+
+| Command | What it does |
+|---|---|
+| `drip ps` | Lists running Wine processes with their prefix, Wine/Proton build and Steam AppID |
+| `drip scan game.exe` / `drip scan <PID>` | Inspects a program without running it |
+| `drip log steam-123.log` | Turns a Wine/Proton log into a list of missing components (`-` reads stdin) |
+| `drip run -- <command>` | Starts a program, watches its error output and writes a report |
+| `drip fix game.exe` | Shows what is missing, asks, backs up the registry, installs and checks |
+| `drip fix --last` | Installs what the last `drip run` found missing |
+| `drip fix -c webview2 --prefix ~/pfx` | Installs a single component (`drip fix --list` shows all of them) |
+| `drip restore --prefix ~/pfx` | Restores the registry from before the last `fix` (`--list` shows all backups) |
+| `drip backup --prefix ~/pfx` | Backs up a prefix's registry by hand |
+| `drip config [KEY [VALUE]]` | Shows or changes settings (the same file the app uses) |
+
+### Use with launchers
+
+`drip run` passes the program's error output through unchanged and returns its exit code. By default it sets `WINEDEBUG=fixme-all,+msgbox`, so the text of error dialogs also ends up in the log.
+
+| Launcher | Setting |
+|---|---|
+| Steam | Game → Properties → Launch options: `drip run -- %command%` |
+| Lutris | Configure → System options → Command prefix: `drip run --` |
+| Heroic | Game settings → Advanced → Wrapper command: `drip`, arguments: `run --` |
+| Plain Wine | `drip run -- wine game.exe` |
+
+When the game exits, run `drip fix --last` or open **Last run** in the app.
+
+### Which Wine is used for installing?
+
+The Wine or Proton that created the prefix, chosen in this order:
+
+1. `--wine`, or the Wine of the process if you gave a PID
+2. `protontricks <appid>` for Steam prefixes (`compatdata/<appid>/pfx`)
+3. The build recorded by the launcher: Proton `config_info` (Steam, umu), Bottles `bottle.yml`, Heroic and Lutris game settings
+4. `wine` from your `PATH`
+
+If the location of the `.exe` and `WINEPREFIX` point to different prefixes, DRIP stops and asks for `--prefix`.
+
+## Safety
+
+- Nothing changes before you confirm (`-y` skips the question on the command line).
+- Before installing, DRIP copies `system.reg`, `user.reg` and `userdef.reg` to `~/.local/state/depfinder/yedekler/`. `restore` brings the registry back, but it does not delete files that were installed.
+- If a program is running in the prefix, `fix` warns you and `restore` refuses to run.
+
+## Files
+
+| Path | Contents |
+|---|---|
+| `~/.config/depfinder/config` | settings |
+| `~/.local/state/depfinder/yedekler/` | registry backups |
+| `~/.local/state/depfinder/runs/` | logs and reports from `drip run` |
+| `~/.cache/depfinder/downloads/` | downloaded installers |
+
+## License
+
+[MIT](LICENSE)

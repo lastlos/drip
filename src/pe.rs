@@ -1,0 +1,167 @@
+//! PE (exe/dll) okuyucu — `object` crate'i üzerine ince katman.
+//! İhtiyacımız olanlar: bitlik, import edilen DLL'ler ve fonksiyonlar (normal + gecikmeli),
+//! export edilen fonksiyon adları, .NET (CLR) başlığı ve runtime sürümü.
+
+use anyhow::{Context, Result, bail};
+use object::LittleEndian as LE;
+use object::pe::{self, ImageNtHeaders32, ImageNtHeaders64};
+use object::read::pe::{ImageNtHeaders, Import, PeFile};
+use std::collections::BTreeSet;
+use std::path::Path;
+
+#[derive(Debug, Clone)]
+pub struct ImportedDll {
+    /// Küçük harf (örn. "msvcp140.dll")
+    pub dll: String,
+    /// İsimle import edilen fonksiyonlar (sıralı ile olanlar atlanır)
+    pub functions: Vec<String>,
+    /// Gecikmeli yükleme: yalnızca çağrılırsa yüklenir, eksikliği kesin sorun değildir
+    pub delay: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct PeInfo {
+    pub is_64: bool,
+    pub is_dll: bool,
+    pub imports: Vec<ImportedDll>,
+    /// .NET derlemesi ise CLR metadata sürümü (örn. "v4.0.30319"); sürüm okunamazsa "?"
+    pub clr_version: Option<String>,
+}
+
+pub fn read(path: &Path) -> Result<PeInfo> {
+    let data = std::fs::read(path).with_context(|| format!("could not read: {}", path.display()))?;
+    parse(&data)
+}
+
+pub fn parse(data: &[u8]) -> Result<PeInfo> {
+    if let Ok(f) = PeFile::<ImageNtHeaders64>::parse(data) {
+        return info(&f, data, true);
+    }
+    match PeFile::<ImageNtHeaders32>::parse(data) {
+        Ok(f) => info(&f, data, false),
+        Err(e) => bail!("not a PE file: {e}"),
+    }
+}
+
+fn info<Pe: ImageNtHeaders>(f: &PeFile<Pe>, data: &[u8], is_64: bool) -> Result<PeInfo> {
+    let chars = f.nt_headers().file_header().characteristics.get(LE);
+    let mut imports = Vec::new();
+
+    if let Some(table) = f.import_table()? {
+        let mut descs = table.descriptors()?;
+        while let Some(d) = descs.next()? {
+            let dll = String::from_utf8_lossy(table.name(d.name.get(LE))?).to_ascii_lowercase();
+            let first = match d.original_first_thunk.get(LE) {
+                0 => d.first_thunk.get(LE),
+                n => n,
+            };
+            let mut functions = Vec::new();
+            if let Ok(mut thunks) = table.thunks(first) {
+                while let Ok(Some(t)) = thunks.next::<Pe>() {
+                    if let Ok(Import::Name(_, name)) = table.import::<Pe>(t) {
+                        functions.push(String::from_utf8_lossy(name).into_owned());
+                    }
+                }
+            }
+            imports.push(ImportedDll { dll, functions, delay: false });
+        }
+    }
+    if let Some(table) = f.delay_load_import_table()? {
+        let mut descs = table.descriptors()?;
+        while let Some(d) = descs.next()? {
+            let dll =
+                String::from_utf8_lossy(table.name(d.dll_name_rva.get(LE))?).to_ascii_lowercase();
+            let mut functions = Vec::new();
+            if let Ok(mut thunks) = table.thunks(d.import_name_table_rva.get(LE)) {
+                while let Ok(Some(t)) = thunks.next::<Pe>() {
+                    if let Ok(Import::Name(_, name)) = table.import::<Pe>(t) {
+                        functions.push(String::from_utf8_lossy(name).into_owned());
+                    }
+                }
+            }
+            imports.push(ImportedDll { dll, functions, delay: true });
+        }
+    }
+
+    Ok(PeInfo {
+        is_64,
+        is_dll: (chars & pe::IMAGE_FILE_DLL) != pe::FileFlags(0),
+        imports,
+        clr_version: clr_version(f, data),
+    })
+}
+
+/// .NET başlığı varsa metadata kökündeki sürüm dizesini döndürür.
+fn clr_version<Pe: ImageNtHeaders>(f: &PeFile<Pe>, data: &[u8]) -> Option<String> {
+    let dir = f.data_directory(pe::IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR)?;
+    let sections = f.section_table();
+    let cor = dir.data(data, &sections).ok()?;
+    // IMAGE_COR20_HEADER: cb(4) major(2) minor(2) MetaData{rva(4) size(4)}
+    let unknown = || Some("?".to_string());
+    if cor.len() < 16 {
+        return unknown();
+    }
+    let md_rva = u32::from_le_bytes(cor[8..12].try_into().ok()?);
+    let Some(md) = sections.pe_data_at(data, md_rva) else {
+        return unknown();
+    };
+    // Metadata kökü: "BSJB" imza(4) major(2) minor(2) reserved(4) length(4) version[length]
+    if md.len() < 16 || &md[0..4] != b"BSJB" {
+        return unknown();
+    }
+    let len = u32::from_le_bytes(md[12..16].try_into().ok()?) as usize;
+    let raw = md.get(16..16 + len)?;
+    let v = String::from_utf8_lossy(raw).trim_end_matches('\0').to_string();
+    Some(if v.is_empty() { "?".into() } else { v })
+}
+
+/// DLL'in export ettiği fonksiyon adları.
+pub fn export_names(data: &[u8]) -> Result<BTreeSet<String>> {
+    fn collect<Pe: ImageNtHeaders>(f: &PeFile<Pe>) -> Result<BTreeSet<String>> {
+        let mut out = BTreeSet::new();
+        if let Some(t) = f.export_table()? {
+            for e in t.exports()? {
+                if let Some(n) = e.name {
+                    out.insert(String::from_utf8_lossy(n).into_owned());
+                }
+            }
+        }
+        Ok(out)
+    }
+    if let Ok(f) = PeFile::<ImageNtHeaders64>::parse(data) {
+        return collect(&f);
+    }
+    collect(&PeFile::<ImageNtHeaders32>::parse(data)?)
+}
+
+/// Wine'ın prefix'e koyduğu kendi DLL'lerinde 0x40'ta bu imzalardan biri bulunur.
+pub fn is_wine_builtin(data: &[u8]) -> bool {
+    data.get(0x40..0x60).is_some_and(|h| {
+        h.starts_with(b"Wine builtin DLL") || h.starts_with(b"Wine placeholder DLL")
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const HOSTNAME: &str = "/usr/lib/x86_64-linux-gnu/wine/x86_64-windows/hostname.exe";
+
+    #[test]
+    fn reads_wine_builtin_exe_if_present() {
+        let Ok(data) = std::fs::read(HOSTNAME) else {
+            eprintln!("{HOSTNAME} yok, test atlandı");
+            return;
+        };
+        let info = parse(&data).unwrap();
+        assert!(info.is_64 && !info.is_dll);
+        assert!(info.imports.iter().any(|i| i.dll == "kernel32.dll" && !i.functions.is_empty()));
+        assert!(info.clr_version.is_none());
+        assert!(is_wine_builtin(&data));
+    }
+
+    #[test]
+    fn rejects_non_pe() {
+        assert!(parse(b"bu bir exe degil").is_err());
+    }
+}

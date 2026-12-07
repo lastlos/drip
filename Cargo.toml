@@ -1,0 +1,32 @@
+[package]
+name = "drip"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Finds and installs missing runtimes for Windows programs under Wine/Proton"
+license = "MIT"
+repository = "https://github.com/lastlos/drip"
+
+[dependencies]
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive"] }
+libc = "0.2.191"
+object = { version = "0.41.0", default-features = false, features = ["read_core", "pe", "std"] }
+regex = "1.13.2"
+serde_json = "1.0.156"
+eframe = { version = "0.38", optional = true, default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
+egui-phosphor = { version = "0.15", optional = true }
+image = { version = "0.25", optional = true, default-features = false, features = ["png"] }
+
+[features]
+# GUI: cargo build --features gui --bin drip-gui
+gui = ["dep:eframe", "dep:egui-phosphor", "dep:image"]
+
+[[bin]]
+name = "drip"
+path = "src/main.rs"
+
+[[bin]]
+name = "drip-gui"
+path = "src/bin/drip-gui.rs"
+required-features = ["gui"]

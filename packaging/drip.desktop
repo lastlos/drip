@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=DRIP
+GenericName=Wine dependency fixer
+Comment=Find and install missing runtimes for Windows programs under Wine and Proton
+Exec=drip-gui
+Icon=drip
+Terminal=false
+Categories=Utility;
+Keywords=wine;proton;webview2;vcrun;dotnet;mono;prefix;
+StartupWMClass=drip

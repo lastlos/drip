@@ -1,0 +1,6 @@
+00e8:err:module:import_dll Library openal32.dll (which is needed by L"Z:\\games\\test\\missing_openal.exe") not found
+00e8:err:module:loader_init Importing dlls for L"Z:\\games\\test\\missing_openal.exe" failed, status c0000135
+0118:err:module:import_dll Library zzzzbase.dll (which is needed by L"Z:\\games\\test\\missing_zzzz.exe") not found
+0118:err:module:loader_init Importing dlls for L"Z:\\games\\test\\missing_zzzz.exe" failed, status c0000135
+wine: Call from 00006FFFFFC7D3B8 to unimplemented function msvcr100.dll._configure_wide_argv, aborting
+wine: Unimplemented function msvcr100.dll._configure_wide_argv called at address 00006FFFFFC7D3B8 (thread 01b8), starting debugger...
