@@ -20,7 +20,10 @@ impl Component {
     pub fn install_hint(&self) -> String {
         match self.installer {
             Installer::Winetricks(verb) => format!("winetricks {verb}"),
-            Installer::Custom => "custom recipe (drip fix)".to_string(),
+            Installer::Custom => match self.id {
+                "dll-overrides" | "winver" => "registry setting (drip fix)".to_string(),
+                _ => "custom recipe (drip fix)".to_string(),
+            },
         }
     }
 }
@@ -66,8 +69,42 @@ pub static COMPONENTS: &[Component] = &[
     wt!("dotnetdesktop9", ".NET 9 Desktop runtime"),
     wt!("xna31", "XNA Framework 3.1"),
     wt!("xna40", "XNA Framework 4.0"),
+    wt!("vcrun6", "Visual C++ 6 runtime"),
+    wt!("mfc40", "MFC 4.0"),
+    wt!("mfc70", "MFC 7.0"),
+    wt!("msvcirt", "MS old iostream runtime (msvcirt)"),
+    wt!("d3dcompiler_42", "D3DCompiler 42"),
+    wt!("d3dcompiler_46", "D3DCompiler 46"),
+    wt!("d3drm", "Direct3D Retained Mode"),
+    wt!("d3dxof", "DirectX .x file loader"),
+    wt!("gdiplus", "GDI+"),
+    wt!("msxml3", "MS XML 3"),
+    wt!("msxml6", "MS XML 6"),
+    wt!("riched20", "Rich Edit 2.0"),
+    wt!("msls31", "Line Services (msls31)"),
+    wt!("quartz", "DirectShow (quartz)"),
+    wt!("devenum", "DirectShow device enumerator"),
+    wt!("amstream", "DirectShow streaming (amstream)"),
+    wt!("qedit", "DirectShow editing (qedit)"),
+    wt!("mf", "Media Foundation"),
+    wt!("l3codecx", "MPEG Layer-3 audio codec"),
+    wt!("directmusic", "DirectMusic"),
+    wt!("directplay", "DirectPlay"),
+    wt!("jet40", "Jet 4.0 database engine"),
+    wt!("comctl32ocx", "VB6 common controls (mscomctl.ocx)"),
+    wt!("comdlg32ocx", "VB6 common dialogs (comdlg32.ocx)"),
+    wt!("richtx32", "VB6 rich text control (richtx32.ocx)"),
+    wt!("tabctl32", "VB6 tab control (tabctl32.ocx)"),
+    wt!("msflxgrd", "VB6 FlexGrid (msflxgrd.ocx)"),
+    wt!("mshflxgd", "VB6 Hierarchical FlexGrid (mshflxgd.ocx)"),
+    wt!("msmask", "VB6 masked edit (msmask32.ocx)"),
     Component { id: "wine-mono", name: "Wine Mono (.NET)", installer: Installer::Custom },
+    Component { id: "wine-gecko", name: "Wine Gecko (HTML engine)", installer: Installer::Custom },
     Component { id: "webview2", name: "Microsoft Edge WebView2", installer: Installer::Custom },
+    // Paket değil, prefix ayarı onarımı (registry); yedekle geri alınır
+    Component { id: "dll-overrides", name: "DLL overrides", installer: Installer::Custom },
+    Component { id: "winver", name: "Windows version for this program", installer: Installer::Custom },
+    Component { id: "dxvk", name: "DXVK (Direct3D on Vulkan)", installer: Installer::Custom },
 ];
 
 pub fn find_component(id: &str) -> Option<&'static Component> {
@@ -152,8 +189,65 @@ static DLL_EXACT: &[(&str, &str)] = &[
     ("openal32", "openal"),
     ("msxml4", "msxml4"),
     ("embeddedbrowserwebview", "webview2"),
+    ("msvcp60", "vcrun6"),
+    ("mfc40", "mfc40"),
+    ("mfc40u", "mfc40"),
+    ("mfc70", "mfc70"),
+    ("mfc70u", "mfc70"),
+    ("msvcirt", "msvcirt"),
+    ("d3dcompiler_42", "d3dcompiler_42"),
+    ("d3dcompiler_46", "d3dcompiler_46"),
+    ("d3drm", "d3drm"),
+    ("d3dxof", "d3dxof"),
+    ("gdiplus", "gdiplus"),
+    ("msxml3", "msxml3"),
+    ("msxml6", "msxml6"),
+    ("riched20", "riched20"),
+    ("msls31", "msls31"),
+    ("quartz", "quartz"),
+    ("devenum", "devenum"),
+    ("amstream", "amstream"),
+    ("qedit", "qedit"),
+    ("mf", "mf"),
+    ("mfplat", "mf"),
+    ("mfreadwrite", "mf"),
+    ("mfplay", "mf"),
+    ("msmpeg2vdec", "mf"),
+    ("l3codecx", "l3codecx"),
+    ("dmime", "directmusic"),
+    ("dmusic", "directmusic"),
+    ("dmusic32", "directmusic"),
+    ("dmsynth", "directmusic"),
+    ("dmstyle", "directmusic"),
+    ("dmband", "directmusic"),
+    ("dmloader", "directmusic"),
+    ("dmcompos", "directmusic"),
+    ("dmscript", "directmusic"),
+    ("dswave", "directmusic"),
+    ("dplayx", "directplay"),
+    ("dpnet", "directplay"),
+    ("dpwsockx", "directplay"),
+    ("dpnhpast", "directplay"),
+    ("msjet40", "jet40"),
+    ("msjetoledb40", "jet40"),
+    ("msjter40", "jet40"),
+    ("msjint40", "jet40"),
     // wine'ın kendi mscoree'si Wine Mono'yu yükler; dosya yoksa (remove_mono sonrası) Mono tarifi geri getirir
     ("mscoree", "wine-mono"),
+];
+
+/// ActiveX denetimleri (.ocx) — ad DLL'lerle çakışır (comctl32.dll ≠ comctl32.ocx), ayrı tablo.
+/// VB6 programları eksikte "Component 'MSCOMCTL.OCX' … not correctly registered" penceresi açar.
+static OCX_EXACT: &[(&str, &str)] = &[
+    ("mscomctl", "comctl32ocx"),
+    ("comctl32", "comctl32ocx"),
+    ("comct332", "comctl32ocx"),
+    ("comdlg32", "comdlg32ocx"),
+    ("richtx32", "richtx32"),
+    ("tabctl32", "tabctl32"),
+    ("msflxgrd", "msflxgrd"),
+    ("mshflxgd", "mshflxgd"),
+    ("msmask32", "msmask"),
 ];
 
 /// Önek eşleşmesi → bileşen id (sıra önemli: daha özel önek önce)
@@ -168,12 +262,16 @@ static DLL_PREFIX: &[(&str, &str)] = &[
     ("xaudio2_", "xact"),
 ];
 
-/// "MSVCR100.dll" → vcrun2010. Tabloda yoksa None.
+/// "MSVCR100.dll" → vcrun2010, "MSCOMCTL.OCX" → comctl32ocx. Tabloda yoksa None.
 pub fn component_for_dll(dll: &str) -> Option<&'static Component> {
     let lower = dll.to_ascii_lowercase();
+    if let Some(stem) = lower.strip_suffix(".ocx") {
+        return OCX_EXACT.iter().find(|(n, _)| *n == stem).map(|(_, id)| component(id));
+    }
     let stem = lower
         .strip_suffix(".dll")
         .or_else(|| lower.strip_suffix(".drv"))
+        .or_else(|| lower.strip_suffix(".ax"))
         .unwrap_or(&lower);
     let id = DLL_EXACT
         .iter()
@@ -189,7 +287,7 @@ mod tests {
 
     #[test]
     fn every_table_entry_points_to_existing_component() {
-        for (_, id) in DLL_EXACT.iter().chain(DLL_PREFIX) {
+        for (_, id) in DLL_EXACT.iter().chain(DLL_PREFIX).chain(OCX_EXACT) {
             component(id); // yoksa panic
         }
     }
@@ -205,5 +303,17 @@ mod tests {
         );
         assert_eq!(component_for_dll("XINPUT1_3.dll").unwrap().id, "xinput");
         assert!(component_for_dll("steam_api64.dll").is_none());
+        assert_eq!(component_for_dll("MSCOMCTL.OCX").unwrap().id, "comctl32ocx");
+        assert!(component_for_dll("comctl32.dll").is_none());
+        assert_eq!(component_for_dll("l3codecx.ax").unwrap().id, "l3codecx");
+        assert_eq!(component_for_dll("dmime.dll").unwrap().id, "directmusic");
+    }
+
+    #[test]
+    fn every_winetricks_verb_is_unique() {
+        let mut seen = std::collections::BTreeSet::new();
+        for c in COMPONENTS {
+            assert!(seen.insert(c.id), "duplicate component {}", c.id);
+        }
     }
 }

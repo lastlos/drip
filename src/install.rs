@@ -96,6 +96,14 @@ pub enum Action {
     Winetricks(&'static str),
     WebView2 { channel: WebView2Channel, wine_version: Option<String>, required: Option<String> },
     WineMono { file: String },
+    /// Wine Gecko kurucuları (mimari başına bir msi)
+    WineGecko { files: Vec<String> },
+    /// HKCU\Software\Wine\DllOverrides onarımı: DLL → yeni değer (None: sil)
+    DllOverrides(Vec<(String, Option<String>)>),
+    /// HKCU\Software\Wine\AppDefaults\<exe> Version (yalnızca bu program)
+    AppWinver { exe_name: String, from: Option<String>, to: String },
+    /// DXVK sürümünü değiştir
+    Dxvk { version: String, current: Option<String>, placement: crate::dxvk::Placement, exe_is_64: bool },
     /// EdgeUpdate servislerini devre dışı bırak (winetricks takılmasın diye)
     DisableEdgeUpdate,
     /// Kurulamıyor; nedeni
@@ -127,6 +135,34 @@ impl Step {
             }
             Action::DisableEdgeUpdate => "Disable the EdgeUpdate services (winetricks waits forever while they run)".into(),
             Action::WineMono { file } => format!("{file} (dl.winehq.org), msiexec /qn"),
+            Action::WineGecko { files } => format!("{} (dl.winehq.org), msiexec /qn", files.join(" + ")),
+            Action::DllOverrides(fixes) => {
+                let parts: Vec<String> = fixes
+                    .iter()
+                    .map(|(d, v)| match v {
+                        Some(v) => format!("{d}={v}"),
+                        None => format!("remove the '{d}' override"),
+                    })
+                    .collect();
+                format!("set DLL overrides: {}", parts.join(", "))
+            }
+            Action::AppWinver { exe_name, from, to } => format!(
+                "Windows version for {exe_name} only: {} → {to} (other programs in the prefix are not affected)",
+                from.as_deref().unwrap_or("default")
+            ),
+            Action::Dxvk { version, current, placement, .. } => {
+                let from = current.as_deref().map(|c| format!("{c} → ")).unwrap_or_default();
+                match placement {
+                    crate::dxvk::Placement::Prefix => {
+                        format!("DXVK {from}{version} into the prefix (system32/syswow64 + DLL overrides); old DLLs are backed up")
+                    }
+                    crate::dxvk::Placement::GameDir(d) => format!(
+                        "DXVK {from}{version} next to the program ({}); the launcher replaces the prefix's copy on every start. \
+                         Old DLLs are backed up. DXVK must be enabled in the launcher.",
+                        d.display()
+                    ),
+                }
+            }
             Action::Unavailable(why) => format!("CANNOT INSTALL: {why}"),
         }
     }
@@ -148,26 +184,9 @@ pub fn winetricks_verbs() -> Result<BTreeSet<String>> {
 
 /// Prefix'in wine'ının beklediği wine-mono kurucusunun adı (appwiz.cpl'den).
 pub fn expected_mono_file(prefix: &Prefix) -> Option<String> {
-    let needle: Vec<u8> = "wine-mono-".encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
-    for dir in ["syswow64", "system32"] {
-        let Ok(data) = fs::read(prefix.windows().join(dir).join("appwiz.cpl")) else { continue };
-        let mut from = 0;
-        while let Some(pos) = data[from..].windows(needle.len()).position(|w| w == needle.as_slice()) {
-            let start = from + pos;
-            // UTF-16 dizeyi NUL'a kadar oku
-            let mut s = String::new();
-            let mut i = start;
-            while i + 1 < data.len() && !(data[i] == 0 && data[i + 1] == 0) && s.len() < 64 {
-                s.push(u16::from_le_bytes([data[i], data[i + 1]]) as u8 as char);
-                i += 2;
-            }
-            if s.ends_with(".msi") && s.chars().nth(10).is_some_and(|c| c.is_ascii_digit()) {
-                return Some(s);
-            }
-            from = start + needle.len();
-        }
-    }
-    None
+    ["syswow64", "system32"]
+        .iter()
+        .find_map(|d| crate::prefix::utf16_msi_name(&prefix.windows().join(d).join("appwiz.cpl"), "wine-mono-"))
 }
 
 /// Runner'ın kullanacağı wine'ın sürümü ("wine-11.0 (Staging)") ve ana numarası.
@@ -245,7 +264,77 @@ pub fn plan_warning(runner: &Runner, prefix: &Prefix) -> Option<String> {
     })
 }
 
+/// Override onarımları. Program biliniyorsa onun taramasından (kapalı DLL'ler dahil, tam liste);
+/// bilinmiyorsa prefix genelinde yalnızca güvenli olan: tablodaki runtime'ların system32'deki gerçek
+/// kopyası override olmadığı için kullanılmıyorsa native,builtin (kapalı override'lara dokunulmaz:
+/// winemenubuilder, nvapi gibileri bilerek kapatılır).
+pub fn override_fixes(prefix: &Prefix, runner: &Runner, exe: Option<&Path>) -> Vec<(String, Option<String>)> {
+    let wine_bin = match runner {
+        Runner::Wine { wine, .. } => Some(wine.clone()),
+        Runner::Proton { .. } => crate::launchers::wine_for_prefix(&prefix.root).map(|d| d.wine),
+    };
+    if let Some(exe) = exe
+        && let Ok(rep) = crate::scan::scan_with(exe, prefix, wine_bin.as_deref())
+    {
+        return rep.override_fixes.into_iter().collect();
+    }
+    let Some(wine) = crate::wineinst::WineInstall::for_prefix(&prefix.root, wine_bin.as_deref()) else { return Vec::new() };
+    let overrides = prefix.dll_overrides();
+    let mut out = BTreeSet::new();
+    let dirs: Vec<(PathBuf, bool)> = if prefix.is_64bit() {
+        vec![(prefix.windows().join("system32"), true), (prefix.windows().join("syswow64"), false)]
+    } else {
+        vec![(prefix.windows().join("system32"), false)]
+    };
+    for (dir, b64) in dirs {
+        let Ok(rd) = fs::read_dir(&dir) else { continue };
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().to_ascii_lowercase();
+            if !name.ends_with(".dll") || crate::rules::component_for_dll(&name).is_none() {
+                continue;
+            }
+            let stem = crate::prefix::normalize_override_name(&name);
+            if overrides.get(&stem).is_some_and(|v| crate::prefix::override_prefers_native(v) || v.is_empty()) {
+                continue;
+            }
+            if matches!(prefix.dll_state(&name, b64), DllState::Native(p) if p.parent() == Some(dir.as_path()))
+                && wine.has_builtin(&name, b64)
+            {
+                out.insert(stem);
+            }
+        }
+    }
+    out.into_iter().map(|d| (d, Some("native,builtin".to_string()))).collect()
+}
+
+fn winver_rank(v: &str) -> u32 {
+    match v {
+        "win11" => 110,
+        "win10" => 100,
+        "win81" => 63,
+        "win8" => 62,
+        "win7" | "win2008r2" => 61,
+        "vista" | "win2008" => 60,
+        "win2003" | "winxp64" => 52,
+        "winxp" => 51,
+        "win2k" => 50,
+        _ => 0,
+    }
+}
+
 pub fn plan(components: &[&'static Component], prefix: &Prefix, verbs: &BTreeSet<String>, runner: &Runner) -> Vec<Step> {
+    plan_for(components, prefix, verbs, runner, None)
+}
+
+/// `exe`: onarımın yapıldığı program (Windows sürümü ve DXVK için gerekli).
+pub fn plan_for(
+    components: &[&'static Component],
+    prefix: &Prefix,
+    verbs: &BTreeSet<String>,
+    runner: &Runner,
+    exe: Option<&Path>,
+) -> Vec<Step> {
+    let need_exe = |what: &str| Action::Unavailable(format!("{what} needs the program: drip fix <program.exe>"));
     let mut steps = components
         .iter()
         .map(|&c| {
@@ -258,6 +347,41 @@ pub fn plan(components: &[&'static Component], prefix: &Prefix, verbs: &BTreeSet
                 (Installer::Custom, "wine-mono") => match expected_mono_file(prefix) {
                     Some(file) => Action::WineMono { file },
                     None => Action::Unavailable("could not read the wine-mono version this prefix expects".into()),
+                },
+                (Installer::Custom, "wine-gecko") => {
+                    let wine_bin = match runner {
+                        Runner::Wine { wine, .. } => Some(wine.clone()),
+                        Runner::Proton { .. } => None,
+                    };
+                    let wi = crate::wineinst::WineInstall::for_prefix(&prefix.root, wine_bin.as_deref());
+                    match prefix.gecko_missing(&crate::wineinst::shared_gecko_dirs(wi.as_ref())) {
+                        Some(files) if !files.is_empty() => Action::WineGecko { files },
+                        Some(_) => Action::Unavailable("Wine Gecko is already installed for this Wine".into()),
+                        None => Action::Unavailable("could not read the wine-gecko version this prefix expects".into()),
+                    }
+                }
+                (Installer::Custom, "dll-overrides") => match override_fixes(prefix, runner, exe) {
+                    f if f.is_empty() => Action::Unavailable("no broken DLL override found".into()),
+                    f => Action::DllOverrides(f),
+                },
+                (Installer::Custom, "winver") => match exe.and_then(|e| e.file_name()) {
+                    None => need_exe("the Windows version setting"),
+                    Some(n) => {
+                        let exe_name = n.to_string_lossy().into_owned();
+                        let from = prefix.effective_winver(&exe_name);
+                        if from.as_deref().is_some_and(|f| winver_rank(f) >= winver_rank("win10")) {
+                            Action::Unavailable(format!(
+                                "Wine already reports {} to {exe_name}",
+                                from.as_deref().unwrap_or("?")
+                            ))
+                        } else {
+                            Action::AppWinver { exe_name, from, to: "win10".into() }
+                        }
+                    }
+                },
+                (Installer::Custom, "dxvk") => match exe {
+                    None => need_exe("choosing a DXVK version"),
+                    Some(exe) => dxvk_action(prefix, exe, None),
                 },
                 (Installer::Custom, id) => Action::Unavailable(format!("no recipe for '{id}'")),
             };
@@ -286,6 +410,63 @@ pub fn plan(components: &[&'static Component], prefix: &Prefix, verbs: &BTreeSet
     steps
 }
 
+/// DXVK adımı. `version` None: değerlendirmenin önerdiği sürüm.
+pub fn dxvk_action(prefix: &Prefix, exe: &Path, version: Option<&str>) -> Action {
+    let is_64 = crate::pe::read(exe).map(|i| i.is_64).unwrap_or(true);
+    let current = crate::dxvk::effective(prefix, exe, is_64).and_then(|(v, _)| v);
+    let version = match version {
+        Some(v) => v.to_string(),
+        None => match crate::dxvk::assess(prefix, exe, is_64) {
+            Some(crate::dxvk::Assessment::Incompatible { suggest, .. }) => suggest.to_string(),
+            Some(crate::dxvk::Assessment::NoVulkan { .. }) => {
+                return Action::Unavailable("Vulkan does not start at all; install the graphics driver first".into());
+            }
+            None => {
+                return Action::Unavailable(
+                    "no DXVK problem found; to switch anyway pick a version: drip dxvk install <version>".into(),
+                );
+            }
+        },
+    };
+    match crate::dxvk::placement(&prefix.root, Some(exe)) {
+        Some(placement) => Action::Dxvk { version, current, placement, exe_is_64: is_64 },
+        None => Action::Unavailable("could not tell where to put DXVK".into()),
+    }
+}
+
+/// Adımın değiştireceği (prefix registry'si dışındaki) dosyalar: kurulumdan önce yedeklenir.
+pub fn files_touched(step: &Step, prefix: &Prefix) -> Vec<PathBuf> {
+    match &step.action {
+        Action::Dxvk { placement, exe_is_64, .. } => {
+            let names: Vec<String> = crate::dxvk::DXVK_DLLS.iter().map(|d| format!("{d}.dll")).collect();
+            let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+            crate::dxvk::targets(prefix, placement, *exe_is_64, &refs)
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Adım uygulandıktan sonra (taze okunan prefix ile) gerçekten yerinde mi?
+pub fn verify_step(step: &Step, prefix: &Prefix) -> Option<bool> {
+    match &step.action {
+        Action::DisableEdgeUpdate => Some(!prefix.edgeupdate_service_enabled()),
+        Action::DllOverrides(fixes) => {
+            let now = prefix.dll_overrides();
+            Some(fixes.iter().all(|(d, v)| match v {
+                None => !now.contains_key(d),
+                Some(v) => now.get(d).is_some_and(|x| x == v),
+            }))
+        }
+        Action::AppWinver { exe_name, to, .. } => Some(prefix.app_winver(exe_name).as_deref() == Some(to.as_str())),
+        Action::Dxvk { version, placement, exe_is_64, .. } => Some(crate::dxvk::verify(prefix, placement, *exe_is_64, version)),
+        Action::WineGecko { .. } => {
+            let wi = crate::wineinst::WineInstall::for_prefix(&prefix.root, None);
+            prefix.gecko_missing(&crate::wineinst::shared_gecko_dirs(wi.as_ref())).map(|m| m.is_empty())
+        }
+        _ => verify(step.component, prefix),
+    }
+}
+
 /// Bileşen prefix'te kurulu mu? None: bu bileşen için kontrol yolu yok.
 pub fn verify(component: &Component, prefix: &Prefix) -> Option<bool> {
     let any_native = |dll: &str| {
@@ -310,6 +491,8 @@ pub fn verify(component: &Component, prefix: &Prefix) -> Option<bool> {
             _ => false,
         }),
         "wine-mono" => Some(prefix.mono_installed()),
+        // Ayar onarımları / DXVK: "kurulu" kavramı yok, adım bazında doğrulanır (verify_step)
+        "dll-overrides" | "winver" | "dxvk" => None,
         _ => None,
     };
     // Dosyadan kontrol edilebiliyorsa yalnızca ona güven (winetricks "kurdum" deyip
@@ -341,7 +524,7 @@ pub fn default_cache_dir() -> Option<PathBuf> {
 }
 
 /// curl ile indirir (önbellekteyse ve özet tutuyorsa tekrar indirmez).
-fn download(url: &str, file: &str, md5: Option<&str>) -> Result<PathBuf> {
+pub fn download(url: &str, file: &str, md5: Option<&str>) -> Result<PathBuf> {
     let dir = cache_dir().context("could not determine the cache directory")?;
     fs::create_dir_all(&dir)?;
     let dest = dir.join(file);
@@ -584,6 +767,43 @@ fn install_webview2(runner: &Runner, prefix: &Prefix, channel: &WebView2Channel)
     Ok(())
 }
 
+fn install_dxvk(runner: &Runner, prefix: &Prefix, version: &str, placement: &crate::dxvk::Placement, exe_is_64: bool) -> Result<()> {
+    use crate::dxvk::{DXVK_DLLS, Placement};
+    let pkg = crate::dxvk::fetch(version)?;
+    let names = crate::dxvk::install_files(&pkg, prefix, placement, exe_is_64)?;
+    // Yeni pakette olmayan DXVK DLL'leri (ör. 2.4+'dan 1.10.3'e inerken d3d8) eski sürümde kalmasın.
+    let stale: Vec<&str> = DXVK_DLLS.iter().copied().filter(|d| !names.contains(&format!("{d}.dll"))).collect();
+    match placement {
+        Placement::GameDir(dir) => {
+            for d in &stale {
+                if let Some(p) = crate::prefix::find_case_insensitive(dir, &format!("{d}.dll"))
+                    && crate::dxvk::dll_version(&p).is_some()
+                {
+                    fs::remove_file(&p).with_context(|| format!("could not remove the old {}", p.display()))?;
+                }
+            }
+            Ok(())
+        }
+        Placement::Prefix => {
+            for n in &names {
+                let stem = n.trim_end_matches(".dll");
+                reg(runner, prefix, &["add", r"HKCU\Software\Wine\DllOverrides", "/v", stem, "/t", "REG_SZ", "/d", "native", "/f"])?;
+            }
+            // Eski DXVK'nin bu sürümde olmayan DLL'leri: override kalkınca wine kendi kopyasını kullanır
+            let ov = prefix.dll_overrides();
+            for d in &stale {
+                if ov.contains_key(*d) {
+                    for name in [d.to_string(), format!("*{d}")] {
+                        let _ = reg(runner, prefix, &["delete", r"HKCU\Software\Wine\DllOverrides", "/v", &name, "/f"]);
+                    }
+                }
+            }
+            wait_wineserver(runner, prefix, SETTLE_TIMEOUT);
+            Ok(())
+        }
+    }
+}
+
 pub fn execute(step: &Step, runner: &Runner, prefix: &Prefix) -> Result<()> {
     match &step.action {
         Action::Unavailable(why) => bail!("{why}"),
@@ -607,6 +827,40 @@ pub fn execute(step: &Step, runner: &Runner, prefix: &Prefix) -> Result<()> {
             Ok(())
         }
         Action::WebView2 { channel, .. } => install_webview2(runner, prefix, channel),
+        Action::WineGecko { files } => {
+            for file in files {
+                let (version, _) = crate::prefix::gecko_version_arch(file).context("could not parse the gecko version")?;
+                let url = format!("https://dl.winehq.org/wine/wine-gecko/{version}/{file}");
+                let msi = download(&url, file, None)?;
+                run_wine(runner, prefix, &["msiexec".into(), "/i".into(), msi.into(), "/qn".into()])?;
+            }
+            Ok(())
+        }
+        Action::DllOverrides(fixes) => {
+            for (dll, v) in fixes {
+                match v {
+                    Some(v) => reg(runner, prefix, &["add", r"HKCU\Software\Wine\DllOverrides", "/v", dll, "/t", "REG_SZ", "/d", v, "/f"])?,
+                    None => {
+                        // winetricks "*ad" biçiminde de yazmış olabilir: ikisini de sil
+                        for name in [dll.clone(), format!("*{dll}")] {
+                            let _ = reg(runner, prefix, &["delete", r"HKCU\Software\Wine\DllOverrides", "/v", &name, "/f"]);
+                        }
+                    }
+                }
+            }
+            wait_wineserver(runner, prefix, SETTLE_TIMEOUT);
+            Ok(())
+        }
+        Action::AppWinver { exe_name, to, .. } => {
+            reg(
+                runner,
+                prefix,
+                &["add", &format!(r"HKCU\Software\Wine\AppDefaults\{exe_name}"), "/v", "Version", "/t", "REG_SZ", "/d", to, "/f"],
+            )?;
+            wait_wineserver(runner, prefix, SETTLE_TIMEOUT);
+            Ok(())
+        }
+        Action::Dxvk { version, placement, exe_is_64, .. } => install_dxvk(runner, prefix, version, placement, *exe_is_64),
         Action::DisableEdgeUpdate => disable_edgeupdate(runner, prefix),
         Action::WineMono { file } => {
             let version = file

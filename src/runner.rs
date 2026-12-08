@@ -37,6 +37,8 @@ pub enum NewFinding<'a> {
     Unknown(&'a Evidence),
     /// Programın açtığı hata penceresi
     Message(&'a Evidence),
+    /// DRIP'in düzeltemeyeceği sorun (Vulkan sürücüsü, 32/64-bit …)
+    Problem(&'a Evidence),
 }
 
 pub struct RunOutcome {
@@ -148,7 +150,7 @@ pub fn run(
                     let _ = echo_out.write_all(&raw);
                 }
                 let line = String::from_utf8_lossy(&raw);
-                let (nd, nu, nm) = (rep.detections.len(), rep.unknown.len(), rep.messages.len());
+                let (nd, nu, nm, np) = (rep.detections.len(), rep.unknown.len(), rep.messages.len(), rep.problems.len());
                 log::analyze_line(&mut rep, line_no, &line);
                 rep.lines_read = line_no;
                 if rep.detections.len() > nd {
@@ -160,6 +162,9 @@ pub fn run(
                 }
                 if rep.messages.len() > nm {
                     on_new(NewFinding::Message(rep.messages.last().unwrap()));
+                }
+                if rep.problems.len() > np {
+                    on_new(NewFinding::Problem(rep.problems.last().unwrap()));
                 }
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => break,

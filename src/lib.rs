@@ -2,6 +2,7 @@
 
 pub mod backup;
 pub mod config;
+pub mod dxvk;
 pub mod install;
 pub mod launchers;
 pub mod log;
@@ -14,3 +15,4 @@ pub mod runner;
 pub mod scan;
 pub mod seen;
 pub mod target;
+pub mod wineinst;

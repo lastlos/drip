@@ -70,6 +70,32 @@ enum Command {
         /// Skip the registry backup before installing
         #[arg(long, alias = "yedeksiz")]
         no_backup: bool,
+        /// The program the fix is for (needed for the Windows version and DXVK fixes; implied by TARGET)
+        #[arg(long)]
+        exe: Option<PathBuf>,
+    },
+    /// Show the DXVK a program uses and whether it suits the graphics card; switch DXVK versions
+    Dxvk {
+        /// .exe path or PID
+        target: Option<String>,
+        /// Prefix (default: found like `scan`)
+        #[arg(long)]
+        prefix: Option<PathBuf>,
+        /// Install this DXVK version (e.g. 2.3, 1.10.3); the old DLLs are backed up (undo: drip restore)
+        #[arg(long)]
+        install: Option<String>,
+        /// Wine binary for the registry changes (plain Wine prefixes)
+        #[arg(long)]
+        wine: Option<PathBuf>,
+        /// List known DXVK versions
+        #[arg(long)]
+        list: bool,
+        /// Do not ask for confirmation
+        #[arg(short = 'y', long)]
+        yes: bool,
+        /// Skip the backup
+        #[arg(long)]
+        no_backup: bool,
     },
     /// Back up a prefix's registry by hand (undo with `restore`)
     #[command(alias = "yedekle")]
@@ -126,15 +152,28 @@ fn main() -> anyhow::Result<()> {
         Command::Ps { all, no_env } => cmd_ps(all, !no_env),
         Command::Log { file } => cmd_log(&file)?,
         Command::Scan { target, prefix } => cmd_scan(&target, prefix)?,
-        Command::Fix { target, prefix, wine, last, log, components, all, yes, list, no_backup } => {
+        Command::Fix { target, prefix, wine, last, log, components, all, yes, list, no_backup, exe } => {
             if list {
                 for c in drip::rules::COMPONENTS {
                     println!("{:<20} {:<32} {}", c.id, c.name, c.install_hint());
                 }
                 return Ok(());
             }
-            let ok = cmd_fix(FixArgs { target, prefix, wine, last, log, components, all, yes, no_backup })?;
+            let ok = cmd_fix(FixArgs { target, prefix, wine, last, log, components, all, yes, no_backup, exe })?;
             if !ok {
+                std::process::exit(1);
+            }
+        }
+        Command::Dxvk { target, prefix, install, wine, list, yes, no_backup } => {
+            if list {
+                for v in drip::dxvk::KNOWN_VERSIONS.iter().rev() {
+                    let note = if *v == drip::dxvk::LEGACY_VERSION { "  (last one for graphics cards without Vulkan 1.3)" } else { "" };
+                    println!("{v}{note}");
+                }
+                return Ok(());
+            }
+            let target = anyhow::Context::context(target, "give the program: drip dxvk <program.exe | PID>")?;
+            if !cmd_dxvk(&target, prefix, install, wine, yes, no_backup)? {
                 std::process::exit(1);
             }
         }
@@ -221,7 +260,15 @@ fn cmd_restore(name: Option<String>, prefix: Option<PathBuf>, list: bool, yes: b
     }
     println!("\nsystem.reg / user.reg / userdef.reg go back to their saved state");
     println!("(DLL overrides, Windows version, service settings, installed programs list).");
-    println!("Installed files are not deleted, so DRIP may still see the component as installed.");
+    let saved = backup::saved_file_paths(b);
+    if saved.is_empty() {
+        println!("Installed files are not deleted, so DRIP may still see the component as installed.");
+    } else {
+        println!("These files go back to their saved state too (DXVK):");
+        for f in saved.iter().take(20) {
+            println!("  {}", f.display());
+        }
+    }
     if !yes && !confirm("Restore?")? {
         println!("Cancelled, nothing was changed.");
         return Ok(());
@@ -229,9 +276,56 @@ fn cmd_restore(name: Option<String>, prefix: Option<PathBuf>, list: bool, yes: b
     // Geri almanın kendisi de geri alınabilsin.
     let now = backup::create(&b.prefix, &format!("before restoring {}", b.name()))
         .context("could not back up the current state, nothing was restored")?;
+    backup::save_files(&now, &backup::saved_file_paths(b)).context("could not back up the current files, nothing was restored")?;
     backup::restore(b)?;
     println!("Restored. The previous state was saved as: {}", now.name());
     Ok(())
+}
+
+fn cmd_dxvk(
+    target: &str,
+    prefix_arg: Option<PathBuf>,
+    install_version: Option<String>,
+    wine_arg: Option<PathBuf>,
+    yes: bool,
+    no_backup: bool,
+) -> anyhow::Result<bool> {
+    use drip::dxvk;
+    use drip::install::{self, Step};
+    use drip::prefix::Prefix;
+    let (exe, prefix_path, proc_wine) = resolve_target(target, prefix_arg)?;
+    let prefix = Prefix::new(&prefix_path);
+    let is_64 = drip::pe::read(&exe).map(|i| i.is_64).unwrap_or(true);
+    println!("program : {} ({}-bit)", exe.display(), if is_64 { 64 } else { 32 });
+    println!("prefix  : {}", prefix_path.display());
+    match dxvk::effective(&prefix, &exe, is_64) {
+        Some((v, p)) => println!("DXVK    : {} ({})", v.as_deref().unwrap_or("version unreadable"), p.display()),
+        None => println!("DXVK    : not installed (Wine's own Direct3D is used)"),
+    }
+    if dxvk::launcher_managed(&prefix_path) {
+        println!("          a launcher manages this prefix and copies its own DXVK on every start;");
+        println!("          a version picked here goes next to the program instead.");
+    }
+    for g in dxvk::gpus() {
+        println!("GPU     : {} — Vulkan {}.{}{}", g.name, g.api.0, g.api.1, if g.software { " (software)" } else { "" });
+    }
+    match dxvk::assess(&prefix, &exe, is_64) {
+        Some(dxvk::Assessment::Incompatible { reason, suggest, .. }) => {
+            println!("\nINCOMPATIBLE: {reason}\nSuggested: DXVK {suggest}  (drip dxvk {target} --install {suggest})")
+        }
+        Some(dxvk::Assessment::NoVulkan { reason }) => {
+            println!("\nPROBLEM: Vulkan does not start ({reason}); install the Vulkan driver (32-bit too for 32-bit games).")
+        }
+        None => println!("\nNo DXVK problem found."),
+    }
+    let Some(version) = install_version else { return Ok(true) };
+    let version = version.trim_start_matches('v').to_string();
+    let wine = wine_arg.or(proc_wine);
+    let src = if wine.is_some() { "given / wine of the running process" } else { "" };
+    let runner = install::choose_runner(&prefix_path, wine, src)?;
+    println!("\ninstalls with: {}", runner.describe());
+    let step = Step { component: drip::rules::component("dxvk"), action: install::dxvk_action(&prefix, &exe, Some(&version)) };
+    apply_steps(&[step], &runner, &prefix_path, yes, no_backup)
 }
 
 fn cmd_config(key: Option<String>, value: Option<String>) -> anyhow::Result<()> {
@@ -315,9 +409,14 @@ fn cmd_run(command: Vec<OsString>, quiet: bool) -> anyhow::Result<i32> {
             }
             NewFinding::Unknown(e) => format!("missing, not in the table: {}", report::symptom_text(&e.symptom)),
             NewFinding::Message(e) => report::symptom_text(&e.symptom),
+            NewFinding::Problem(e) => report::symptom_text(&e.symptom),
         };
         eprintln!("[drip] {msg}");
-        let title = if matches!(f, NewFinding::Message(_)) { "DRIP: error dialog" } else { "DRIP: missing dependency" };
+        let title = match f {
+            NewFinding::Message(_) => "DRIP: error dialog",
+            NewFinding::Problem(_) => "DRIP: problem found",
+            _ => "DRIP: missing dependency",
+        };
         notify(title, &msg);
     })?;
 
@@ -363,6 +462,7 @@ struct FixArgs {
     all: bool,
     yes: bool,
     no_backup: bool,
+    exe: Option<PathBuf>,
 }
 
 /// key=value dosyası (son-calistirma)
@@ -377,7 +477,7 @@ fn read_kv(path: &std::path::Path) -> std::collections::HashMap<String, String> 
 /// true: her şey kuruldu/doğrulandı (ya da yapılacak bir şey yoktu)
 fn cmd_fix(a: FixArgs) -> anyhow::Result<bool> {
     use anyhow::{Context, bail};
-    use drip::install::{self, Action};
+    use drip::install;
     use drip::prefix::Prefix;
     use drip::rules::{self, Component};
     use drip::scan::Certainty;
@@ -389,10 +489,12 @@ fn cmd_fix(a: FixArgs) -> anyhow::Result<bool> {
     };
     let mut prefix_path = a.prefix.clone();
     let mut proc_wine = None;
+    let mut fix_exe = a.exe.clone().map(|e| std::fs::canonicalize(&e).unwrap_or(e));
 
     if let Some(t) = &a.target {
         let (exe, pfx, w) = resolve_target(t, a.prefix.clone())?;
-        let rep = drip::scan::scan(&exe, &Prefix::new(&pfx))?;
+        let rep = drip::scan::scan_with(&exe, &Prefix::new(&pfx), w.as_deref().or(a.wine.as_deref()))?;
+        fix_exe.get_or_insert(exe.clone());
         for (c, cert) in rep.components() {
             add(c, cert, "static analysis");
         }
@@ -475,12 +577,37 @@ fn cmd_fix(a: FixArgs) -> anyhow::Result<bool> {
     }
     let needs_verbs = selected.iter().any(|c| matches!(c.installer, rules::Installer::Winetricks(_)));
     let verbs = if needs_verbs { install::winetricks_verbs()? } else { Default::default() };
-    let steps = install::plan(&selected, &prefix, &verbs, &runner);
+    let steps = install::plan_for(&selected, &prefix, &verbs, &runner, fix_exe.as_deref());
 
     if steps.is_empty() {
         println!("\nNothing left to install.");
         return Ok(true);
     }
+    apply_steps(&steps, &runner, &prefix_path, a.yes, a.no_backup)
+}
+
+fn step_label(s: &drip::install::Step) -> String {
+    use drip::install::Action;
+    match &s.action {
+        Action::DisableEdgeUpdate => "EdgeUpdate services".to_string(),
+        _ => format!("{} ({})", s.component.name, s.component.id),
+    }
+}
+
+/// Planı göster → onay → yedek (registry + değişecek dosyalar) → uygula → doğrula → özet.
+fn apply_steps(
+    steps: &[drip::install::Step],
+    runner: &drip::install::Runner,
+    prefix_path: &std::path::Path,
+    yes: bool,
+    no_backup: bool,
+) -> anyhow::Result<bool> {
+    use anyhow::bail;
+    use drip::install::{self, Action};
+    use drip::prefix::Prefix;
+    let prefix = Prefix::new(prefix_path);
+    let runner = runner.clone();
+    let a_yes = yes;
     println!("\nInstall plan:");
     for (i, s) in steps.iter().enumerate() {
         match s.action {
@@ -502,7 +629,7 @@ fn cmd_fix(a: FixArgs) -> anyhow::Result<bool> {
     // Prefix'te çalışan program varsa uyar
     let busy: Vec<_> = process::find_wine_processes(true)
         .into_iter()
-        .filter(|p| !p.is_wineserver && p.prefix.as_deref() == Some(prefix_path.as_path()))
+        .filter(|p| !p.is_wineserver && p.prefix.as_deref() == Some(prefix_path))
         .filter(|p| p.windows_exe.as_deref().is_some_and(|e| !e.to_ascii_lowercase().starts_with("c:\\windows\\")))
         .collect();
     if !busy.is_empty() {
@@ -512,15 +639,24 @@ fn cmd_fix(a: FixArgs) -> anyhow::Result<bool> {
         }
     }
 
-    if !a.yes && !confirm(&format!("\nApply {} step(s)?", runnable.len()))? {
+    if !a_yes && !confirm(&format!("\nApply {} step(s)?", runnable.len()))? {
         println!("Cancelled, nothing was changed.");
         return Ok(false);
     }
 
-    if !a.no_backup {
+    if !no_backup {
         let ids: Vec<&str> = runnable.iter().map(|s| s.component.id).collect();
-        match drip::backup::create(&prefix_path, &format!("fix {}", ids.join(" "))) {
-            Ok(b) => println!("\nRegistry backup: {}  (undo with: drip restore {})", b.dir.display(), b.name()),
+        match drip::backup::create(prefix_path, &format!("fix {}", ids.join(" "))) {
+            Ok(b) => {
+                println!("\nRegistry backup: {}  (undo with: drip restore {})", b.dir.display(), b.name());
+                let files: Vec<PathBuf> = runnable.iter().flat_map(|s| install::files_touched(s, &prefix)).collect();
+                if let Err(e) = drip::backup::save_files(&b, &files) {
+                    bail!("could not back up the files this changes: {e:#}\nPass --no-backup to install anyway.");
+                }
+                if !files.is_empty() {
+                    println!("Files that change are backed up too ({}).", files.len());
+                }
+            }
             // Yedeksiz devam etmek kullanıcının kararı olmalı.
             Err(e) => bail!("could not back up the registry: {e:#}\nPass --no-backup to install anyway."),
         }
@@ -531,19 +667,14 @@ fn cmd_fix(a: FixArgs) -> anyhow::Result<bool> {
     for s in &runnable {
         match s.action {
             Action::DisableEdgeUpdate => println!("\n=== Disabling the EdgeUpdate services…"),
+            Action::DllOverrides(_) | Action::AppWinver { .. } => println!("\n=== Changing {} ({})…", s.component.name, s.component.id),
             _ => println!("\n=== Installing {} ({})…", s.component.name, s.component.id),
         }
         let res = install::execute(s, &runner, &prefix);
         // Registry önbelleğe alınmış olabilir: doğrulamayı diskten taze okuyarak yap.
-        let fresh = Prefix::new(&prefix_path);
-        let check = match s.action {
-            Action::DisableEdgeUpdate => Some(!fresh.edgeupdate_service_enabled()),
-            _ => install::verify(s.component, &fresh),
-        };
-        let label = match s.action {
-            Action::DisableEdgeUpdate => "EdgeUpdate services".to_string(),
-            _ => format!("{} ({})", s.component.name, s.component.id),
-        };
+        let fresh = Prefix::new(prefix_path);
+        let check = install::verify_step(s, &fresh);
+        let label = step_label(s);
         let status = match (res, check) {
             (Err(e), Some(true)) => format!("installed ✓ (the command failed but the component is in place: {e})"),
             (Err(e), _) => {
@@ -551,10 +682,13 @@ fn cmd_fix(a: FixArgs) -> anyhow::Result<bool> {
                 format!("FAILED: {e}")
             }
             (Ok(()), Some(true)) if matches!(s.action, Action::DisableEdgeUpdate) => "disabled ✓ (verified)".to_string(),
+            (Ok(()), Some(true)) if matches!(s.action, Action::DllOverrides(_) | Action::AppWinver { .. }) => {
+                "changed ✓ (verified)".to_string()
+            }
             (Ok(()), Some(true)) => "installed ✓ (verified)".to_string(),
             (Ok(()), Some(false)) => {
                 all_ok = false;
-                "the command finished but the component is not in the prefix ✗".to_string()
+                "the command finished but the change is not in place ✗".to_string()
             }
             (Ok(()), None) => "command succeeded (no way to verify)".to_string(),
         };

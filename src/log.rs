@@ -8,6 +8,9 @@
 //!   err:mscoree:... Wine Mono is not installed
 //!   WebView2 ile ilgili hata satırları
 //!   trace:msgbox:MSGBOX_OnInit L"..."  (WINEDEBUG=+msgbox: programın gösterdiği hata penceresi)
+//!   err:mshtml:load_gecko Could not find Wine Gecko. HTML rendering will be disabled.  (wine 9 mshtml.dll)
+//!   DXVK: "Skipping: Device does not support …", "DXVK: No adapters found", "Failed to create Vulkan instance"
+//!   ShellExecuteEx failed: Bad EXE format for …  (64-bit exe + 32-bit prefix; yalnız İngilizce yerel ayarda)
 
 use crate::rules::{self, Component};
 use regex::Regex;
@@ -24,6 +27,8 @@ pub enum Symptom {
     Pattern { description: &'static str },
     /// Programın açtığı MessageBox metni (wine 80 karakterden sonrasını "..." ile keser)
     MessageBox { text: String },
+    /// Teşhis (değişken metinli): uyumsuzluk ya da DRIP'in düzeltemediği sorun
+    Problem { text: String },
 }
 
 #[derive(Debug, Clone)]
@@ -47,6 +52,10 @@ pub struct Report {
     pub unknown: Vec<Evidence>,
     /// Programın gösterdiği hata pencereleri (MessageBox), ilk görülme sırasına göre
     pub messages: Vec<Evidence>,
+    /// DRIP'in kuramayacağı/ayarlayamayacağı sorunlar (Vulkan sürücüsü, 32/64-bit uyuşmazlığı …)
+    pub problems: Vec<Evidence>,
+    /// DXVK satırlarının birikimi (bir kartın atlanması tek başına sorun değildir)
+    pub dxvk: crate::dxvk::LogVerdict,
     pub lines_read: usize,
 }
 
@@ -67,8 +76,14 @@ impl Report {
         }
     }
 
+    fn add_problem(&mut self, ev: Evidence) {
+        if !self.problems.iter().any(|e| e.symptom == ev.symptom) {
+            self.problems.push(ev);
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
-        self.detections.is_empty() && self.unknown.is_empty() && self.messages.is_empty()
+        self.detections.is_empty() && self.unknown.is_empty() && self.messages.is_empty() && self.problems.is_empty()
     }
 }
 
@@ -102,6 +117,20 @@ static RE_DOTNET_FW: LazyLock<Regex> = LazyLock::new(|| {
 static RE_ASSEMBLY: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"Could not load file or assembly '(Microsoft\.Xna\.Framework[\w.]*), Version=(\d+)\.(\d+)").unwrap()
 });
+/// .NET Framework isteyen pencereler: "one of the following versions of the .NET Framework: v4.0.30319",
+/// "requires .NET Framework 4.7.2"
+static RE_NETFX: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\.NET Framework\b[^0-9]{0,60}v?([1-4])\.(\d)").unwrap());
+/// .NET (Core) apphost: "You must install .NET Desktop Runtime 6.0 to run this application"
+static RE_NET_RUNTIME: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)install (?:or update )?\.NET (Desktop |Core )?Runtime (\d+)").unwrap());
+/// Daha yeni Windows isteyen pencereler
+static RE_WINVER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:requires?|need(?:s|ed)?|only (?:runs|works) on|supported on|run on)[^.\n]{0,20}\bWindows (?:7|8|8\.1|10|11|Vista)\b|(?:operating system|windows version|os version) (?:is )?(?:not supported|unsupported|too old)|unsupported (?:operating system|windows version)").unwrap()
+});
+static RE_GECKO: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"Could not find Wine Gecko").unwrap());
+static RE_BAD_EXE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"Bad EXE format for (.+?)\.?\s*$").unwrap());
+
 static RE_HOSTFXR: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)required library hostfxr\.dll could not be found").unwrap());
 
@@ -125,6 +154,22 @@ fn managed_hints(report: &mut Report, text: &str, e: &Evidence) -> bool {
         report.add(rules::component(id), e.clone());
         found = true;
     }
+    for c in RE_NETFX.captures_iter(text) {
+        let id = if &c[1] == "4" { "dotnet48" } else if &c[1] == "1" { continue } else { "dotnet35" };
+        report.add(rules::component(id), e.clone());
+        found = true;
+    }
+    for c in RE_NET_RUNTIME.captures_iter(text) {
+        let fw = if c.get(1).is_some_and(|m| m.as_str().eq_ignore_ascii_case("desktop ")) {
+            "Microsoft.WindowsDesktop.App"
+        } else {
+            "Microsoft.NETCore.App"
+        };
+        if let Some(comp) = rules::dotnet_framework_component(fw, c[2].parse().unwrap_or(0)) {
+            report.add(comp, e.clone());
+            found = true;
+        }
+    }
     found
 }
 
@@ -132,7 +177,7 @@ static RE_MSGBOX: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"trace:msgbox:MSGBOX_OnInit L"((?:[^"\\]|\\.)*)"(\.\.\.)?"#).unwrap()
 });
 static RE_DLL_NAME: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)\b[a-z0-9_.-]+\.dll\b").unwrap());
+    LazyLock::new(|| Regex::new(r"(?i)\b[a-z0-9_.-]+\.(?:dll|ocx|ax)\b").unwrap());
 
 /// wine'ın debugstr_w kaçışlarını çözer: \n \t \r \" \\ ve \XXXX (4 hane onaltılık).
 pub fn decode_debugstr(s: &str) -> String {
@@ -208,6 +253,9 @@ pub fn analyze_line(report: &mut Report, line_no: usize, line: &str) {
         }
         let e = ev(Symptom::MessageBox { text: text.clone() });
         managed_hints(report, &text, &e);
+        if RE_WINVER.is_match(&text) {
+            report.add(rules::component("winver"), e.clone());
+        }
         // "MSVCP140.dll bulunamadı" türü pencerelerdeki DLL adları → bileşen
         for m in RE_DLL_NAME.find_iter(&text) {
             if let Some(comp) = rules::component_for_dll(m.as_str()) {
@@ -225,6 +273,43 @@ pub fn analyze_line(report: &mut Report, line_no: usize, line: &str) {
     }
     if RE_ASSEMBLY.is_match(line) {
         managed_hints(report, line, &ev(Symptom::Pattern { description: "an XNA assembly could not be loaded" }));
+        return;
+    }
+    if RE_GECKO.is_match(line) {
+        report.add(
+            rules::component("wine-gecko"),
+            ev(Symptom::Pattern { description: "Wine Gecko is not installed (HTML pages render blank)" }),
+        );
+        return;
+    }
+    if let Some(c) = RE_BAD_EXE.captures(line) {
+        report.add_problem(ev(Symptom::Problem {
+            text: format!(
+                "Wine refused {} (bad EXE format): a 64-bit program in a 32-bit prefix, or a damaged file. \
+                 A 64-bit program needs a 64-bit prefix.",
+                c[1].trim()
+            ),
+        }));
+        return;
+    }
+    if report.dxvk.feed(line) {
+        match report.dxvk.problem() {
+            Some(crate::dxvk::Problem::NoVulkan { reason }) => report.add_problem(ev(Symptom::Problem {
+                text: format!(
+                    "Vulkan could not start ({reason}). Install the Vulkan driver for your graphics card, \
+                     including the 32-bit one for 32-bit games; a DXVK version change will not help."
+                ),
+            })),
+            Some(crate::dxvk::Problem::Incompatible { reason, needs_vulkan_13 }) => {
+                let suggest = crate::dxvk::recommend(report.dxvk.version.as_deref(), needs_vulkan_13);
+                let ver = report.dxvk.version.as_deref().map(|v| format!("DXVK {v}")).unwrap_or_else(|| "DXVK".into());
+                report.add(
+                    rules::component("dxvk"),
+                    ev(Symptom::Problem { text: format!("{ver} is incompatible with the graphics card: {reason} — try DXVK {suggest}") }),
+                );
+            }
+            None => {}
+        }
         return;
     }
     if RE_HOSTFXR.is_match(line) {
@@ -358,5 +443,42 @@ mod tests {
         );
         let ids: Vec<_> = r.detections.iter().map(|d| d.component.id).collect();
         assert_eq!(ids, ["vcrun2022"]);
+    }
+
+    #[test]
+    fn gecko_dxvk_badexe_and_dialog_texts() {
+        let r = run(concat!(
+            // wine 9 mshtml.dll'deki metin
+            "0024:err:mshtml:load_gecko Could not find Wine Gecko. HTML rendering will be disabled.\n",
+            // gerçek wine 9 çıktısı (32-bit prefix'te 64-bit exe, LC_ALL=C)
+            "ShellExecuteEx failed: Bad EXE format for Z:\\usr\\lib\\hostname.exe.\n",
+            // DXVK kaynağındaki mesajlar
+            "info:  DXVK: v2.3\n",
+            "info:    Skipping: Device does not support Vulkan 1.3\n",
+            "warn:  DXVK: No adapters found. Please check your device filter settings\n",
+            // VB6 / .NET / Windows sürümü pencereleri
+            "0024:trace:msgbox:MSGBOX_OnInit L\"Component 'MSCOMCTL.OCX' or one of its dependencies not correctly registered: a file is missing or invalid\"\n",
+            "0024:trace:msgbox:MSGBOX_OnInit L\"To run this application, you first must install one of the following versions of the .NET Framework:\\n  v4.0.30319\"\n",
+            "0024:trace:msgbox:MSGBOX_OnInit L\"You must install .NET Desktop Runtime 6.0.36 (x64)\"\n",
+            "0024:trace:msgbox:MSGBOX_OnInit L\"This program requires Windows 7 or later.\"\n",
+        ));
+        let ids: Vec<_> = r.detections.iter().map(|d| d.component.id).collect();
+        assert_eq!(ids, ["wine-gecko", "dxvk", "comctl32ocx", "dotnet48", "dotnetdesktop6", "winver"]);
+        assert_eq!(r.problems.len(), 1);
+        assert!(matches!(&r.problems[0].symptom, Symptom::Problem { text } if text.contains("64-bit")));
+        let dx = &r.detections[1].evidence[0].symptom;
+        assert!(matches!(dx, Symptom::Problem { text } if text.contains("DXVK 2.3") && text.contains("1.10.3")), "{dx:?}");
+
+        // Vulkan hiç yok → düzeltilemeyen sorun, DXVK bileşeni değil
+        let r = run("err:   DxvkInstance::createInstance: Failed to create Vulkan instance\n");
+        assert!(r.detections.is_empty());
+        assert_eq!(r.problems.len(), 1);
+        // Sorunsuz DXVK logu ve sıradan pencereler yanlış alarm vermez
+        let r = run(concat!(
+            "info:  DXVK: v2.1-5-g08118131\n",
+            "info:    Skipping: Software driver\n",
+            "0024:trace:msgbox:MSGBOX_OnInit L\"Windows Installer 4.5\"\n",
+        ));
+        assert!(r.detections.is_empty() && r.problems.is_empty(), "{:?}", r.detections);
     }
 }

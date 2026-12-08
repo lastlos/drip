@@ -12,6 +12,7 @@ pub fn symptom_text(s: &Symptom) -> String {
         }
         Symptom::Pattern { description } => description.to_string(),
         Symptom::MessageBox { text } => format!("error dialog: \"{}\"", one_line(text)),
+        Symptom::Problem { text } => text.clone(),
     }
 }
 
@@ -55,6 +56,12 @@ pub fn render(r: &Report) -> String {
             evidence_line(&mut out, e);
         }
     }
+    if !r.problems.is_empty() {
+        let _ = writeln!(out, "\nProblems DRIP cannot fix by itself:");
+        for e in &r.problems {
+            evidence_line(&mut out, e);
+        }
+    }
     if !r.messages.is_empty() {
         let _ = writeln!(out, "\nError dialogs shown by the program:");
         for e in &r.messages {
@@ -88,7 +95,14 @@ pub fn render_scan(r: &crate::scan::ScanReport) -> String {
                 }
             }
         }
-        let unknown: Vec<_> = r.findings.iter().filter(|f| f.component.is_none()).collect();
+        let problems: Vec<_> = r.findings.iter().filter(|f| f.problem).collect();
+        if !problems.is_empty() {
+            let _ = writeln!(out, "\nProblems DRIP cannot fix by itself:");
+            for f in problems {
+                let _ = writeln!(out, "  [PROBLEM ] {}", f.reason);
+            }
+        }
+        let unknown: Vec<_> = r.findings.iter().filter(|f| f.component.is_none() && !f.problem).collect();
         if !unknown.is_empty() {
             let _ = writeln!(out, "\nMissing items with no installable component (a game file may be missing):");
             for f in unknown {

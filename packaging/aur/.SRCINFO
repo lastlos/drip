@@ -1,6 +1,6 @@
 pkgbase = drip
 	pkgdesc = Find and install missing runtimes (WebView2, Visual C++, .NET, DirectX) for Windows programs under Wine and Proton
-	pkgver = 0.2.0
+	pkgver = 0.3.0
 	pkgrel = 1
 	url = https://github.com/lastlos/drip
 	arch = x86_64
@@ -24,7 +24,7 @@ pkgbase = drip
 	optdepends = libnotify: desktop notifications from drip run
 	optdepends = gsfonts: the interface font (Nimbus Sans)
 	optdepends = ttf-dejavu: terminal font and extra glyphs
-	source = drip::git+https://github.com/lastlos/drip.git#tag=v0.2.0
+	source = drip::git+https://github.com/lastlos/drip.git#tag=v0.3.0
 	sha256sums = SKIP
 
 pkgname = drip

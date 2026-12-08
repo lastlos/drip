@@ -9,6 +9,9 @@
 //!   bilgi            key=value: prefix, tarih, sebep
 //!   system.reg ...   kopyalar
 //!   dosyalar.txt     "system32/x.dll" satırları
+//!   yedek-dosyalar.txt  isteğe bağlı: kurulumun DEĞİŞTİRECEĞİ dosyalar (DXVK DLL'leri). Satır:
+//!                    "<mutlak yol>\tfile\t<saklanan ad>" | "\tlink\t<hedef>" | "\tnone\t" (yoktu → geri almada silinir)
+//!   dosya/           saklanan kopyalar
 
 use anyhow::{Context, Result, bail};
 use std::collections::BTreeSet;
@@ -201,6 +204,85 @@ pub fn added_files(b: &Backup) -> Vec<String> {
     list_windows_files(&b.prefix).into_iter().filter(|f| !before.contains(f)).collect()
 }
 
+const FILE_MANIFEST: &str = "yedek-dosyalar.txt";
+
+/// Kurulumun değiştireceği dosyaları yedeğe ekler (geri almada eski hallerine döner; yoksa silinir).
+pub fn save_files(b: &Backup, files: &[PathBuf]) -> Result<()> {
+    if files.is_empty() {
+        return Ok(());
+    }
+    let store = b.dir.join("dosya");
+    fs::create_dir_all(&store)?;
+    let mut lines: Vec<String> = fs::read_to_string(b.dir.join(FILE_MANIFEST))
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    for (i, f) in files.iter().enumerate() {
+        let path = f.display().to_string();
+        if path.contains('\t') || path.contains('\n') || lines.iter().any(|l| l.split('\t').next() == Some(path.as_str())) {
+            continue;
+        }
+        let line = if f.is_symlink() {
+            format!("{path}\tlink\t{}", fs::read_link(f)?.display())
+        } else if f.is_file() {
+            let name = format!("{}-{}", lines.len() + i, f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
+            fs::copy(f, store.join(&name)).with_context(|| format!("could not back up {}", f.display()))?;
+            format!("{path}\tfile\t{name}")
+        } else {
+            format!("{path}\tnone\t")
+        };
+        lines.push(line);
+    }
+    fs::write(b.dir.join(FILE_MANIFEST), lines.join("\n") + "\n")?;
+    Ok(())
+}
+
+/// Yedekteki dosya kayıtlarının yolları (geri almadan önce mevcut hallerini saklamak için).
+pub fn saved_file_paths(b: &Backup) -> Vec<PathBuf> {
+    fs::read_to_string(b.dir.join(FILE_MANIFEST))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| l.split('\t').next().filter(|p| !p.is_empty()).map(PathBuf::from))
+        .collect()
+}
+
+fn restore_files(b: &Backup) -> Result<()> {
+    let Ok(text) = fs::read_to_string(b.dir.join(FILE_MANIFEST)) else { return Ok(()) };
+    for l in text.lines() {
+        let mut it = l.splitn(3, '\t');
+        let (Some(path), Some(kind), Some(data)) = (it.next(), it.next(), it.next()) else { continue };
+        let dst = PathBuf::from(path);
+        let Some(dir) = dst.parent() else { continue };
+        if !dir.is_dir() {
+            continue;
+        }
+        let remove = || -> Result<()> {
+            if dst.is_symlink() || dst.exists() {
+                fs::remove_file(&dst).with_context(|| format!("could not remove {}", dst.display()))?;
+            }
+            Ok(())
+        };
+        match kind {
+            "file" => {
+                let tmp = dir.join(format!(".{}.depfinder-tmp", dst.file_name().unwrap_or_default().to_string_lossy()));
+                fs::copy(b.dir.join("dosya").join(data), &tmp).with_context(|| format!("could not write {}", tmp.display()))?;
+                if dst.is_symlink() {
+                    fs::remove_file(&dst)?;
+                }
+                fs::rename(&tmp, &dst).with_context(|| format!("could not replace {}", dst.display()))?;
+            }
+            "link" => {
+                remove()?;
+                std::os::unix::fs::symlink(data, &dst).with_context(|| format!("could not relink {}", dst.display()))?;
+            }
+            "none" => remove()?,
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// Registry dosyalarını prefix'e geri yazar. Çağıran, prefix'te wineserver çalışmadığından
 /// emin olmalı (yoksa wineserver kapanırken kendi kopyasını diske yazar ve geri alma kaybolur).
 pub fn restore(b: &Backup) -> Result<()> {
@@ -218,7 +300,7 @@ pub fn restore(b: &Backup) -> Result<()> {
         fs::copy(&src, &tmp).with_context(|| format!("could not write {}", tmp.display()))?;
         fs::rename(&tmp, &dst).with_context(|| format!("could not replace {}", dst.display()))?;
     }
-    Ok(())
+    restore_files(b)
 }
 
 #[cfg(test)]
@@ -262,6 +344,31 @@ mod tests {
             create_in(&root, &pfx, "x").unwrap();
         }
         assert_eq!(list_in(&root).len(), KEEP_PER_PREFIX);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn file_backup_roundtrip() {
+        let tmp = std::env::temp_dir().join(format!("depfinder-filebackup-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let pfx = fake_prefix(&tmp, "x");
+        let game = tmp.join("game");
+        fs::create_dir_all(&game).unwrap();
+        fs::write(game.join("d3d11.dll"), "old").unwrap();
+        std::os::unix::fs::symlink("/nowhere/dxgi.dll", game.join("dxgi.dll")).unwrap();
+        let b = create_in(&tmp.join("yedekler"), &pfx, "dxvk").unwrap();
+        let files = [game.join("d3d11.dll"), game.join("dxgi.dll"), game.join("d3d9.dll")];
+        save_files(&b, &files).unwrap();
+        assert_eq!(saved_file_paths(&b).len(), 3);
+        // kurulum taklidi
+        fs::write(game.join("d3d11.dll"), "new").unwrap();
+        fs::remove_file(game.join("dxgi.dll")).unwrap();
+        fs::write(game.join("dxgi.dll"), "new").unwrap();
+        fs::write(game.join("d3d9.dll"), "new").unwrap();
+        restore(&b).unwrap();
+        assert_eq!(fs::read_to_string(game.join("d3d11.dll")).unwrap(), "old");
+        assert_eq!(fs::read_link(game.join("dxgi.dll")).unwrap(), PathBuf::from("/nowhere/dxgi.dll"));
+        assert!(!game.join("d3d9.dll").exists());
         let _ = fs::remove_dir_all(&tmp);
     }
 

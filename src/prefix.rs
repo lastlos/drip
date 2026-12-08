@@ -6,7 +6,7 @@
 //! gerçek .NET Framework dosya sisteminden (clr.dll / mscorwks.dll) anlaşılır.
 
 use crate::pe;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -297,6 +297,90 @@ impl Prefix {
         .any(|p| self.windows().join(p).is_dir())
     }
 
+    /// HKCU\Software\Wine\DllOverrides: DLL adı (küçük harf, ".dll" ve winetricks'in "*" öneki
+    /// atılmış) → değer ("native,builtin", "builtin", "" = devre dışı).
+    pub fn dll_overrides(&self) -> BTreeMap<String, String> {
+        self.user_registry()
+            .key(r"Software\Wine\DllOverrides")
+            .map(|m| m.iter().map(|(k, v)| (normalize_override_name(k), v.trim().to_ascii_lowercase())).collect())
+            .unwrap_or_default()
+    }
+
+    /// Programa özel Windows sürümü: HKCU\Software\Wine\AppDefaults\<exe>\Version
+    pub fn app_winver(&self, exe_name: &str) -> Option<String> {
+        self.user_registry()
+            .value(&format!(r"Software\Wine\AppDefaults\{exe_name}"), "Version")
+            .map(|v| v.to_ascii_lowercase())
+    }
+
+    /// Prefix genelinde Wine'ın bildirdiği Windows sürümü ("win10", "winxp" …).
+    /// Wine önce HKCU\Software\Wine "Version"a, yoksa HKLM'deki CurrentVersion'a bakar.
+    pub fn global_winver(&self) -> Option<String> {
+        if let Some(v) = self.user_registry().value(r"Software\Wine", "Version") {
+            return Some(v.to_ascii_lowercase());
+        }
+        let reg = self.registry();
+        let key = r"Software\Microsoft\Windows NT\CurrentVersion";
+        let cur = reg.value(key, "CurrentVersion")?;
+        let build: u32 = reg.value(key, "CurrentBuildNumber").or_else(|| reg.value(key, "CurrentBuild")).and_then(|b| b.parse().ok()).unwrap_or(0);
+        Some(
+            match cur {
+                "10.0" | "6.3" if build >= 22000 => "win11",
+                "10.0" | "6.3" if build >= 10240 => "win10",
+                "6.3" => "win81",
+                "6.2" => "win8",
+                "6.1" => "win7",
+                "6.0" => "vista",
+                "5.2" => "win2003",
+                "5.1" => "winxp",
+                "5.0" => "win2k",
+                _ => return None,
+            }
+            .to_string(),
+        )
+    }
+
+    /// Bu program için geçerli Windows sürümü: programa özel ayar, yoksa prefix geneli.
+    pub fn effective_winver(&self, exe_name: &str) -> Option<String> {
+        self.app_winver(exe_name).or_else(|| self.global_winver())
+    }
+
+    /// Prefix'in wine'ının istediği eklenti kurucuları (appwiz.cpl'deki UTF-16 "wine-gecko-X-x86_64.msi"),
+    /// sistem dizini başına: system32 → 64-bit (64-bit prefix'te), syswow64 → 32-bit.
+    pub fn addon_files(&self, name_prefix: &str) -> Vec<(String, PathBuf)> {
+        let mut out = Vec::new();
+        for dir in ["system32", "syswow64"] {
+            let d = self.windows().join(dir);
+            if let Some(f) = utf16_msi_name(&d.join("appwiz.cpl"), name_prefix) {
+                out.push((f, d));
+            }
+        }
+        out
+    }
+
+    /// Wine Gecko: beklenen her mimari için `<sistem dizini>/gecko/<sürüm>/wine_gecko` var mı.
+    /// `shared`: wine'ın kendi paylaşılan gecko dizinleri (dağıtım paketi / Proton). Oradaysa kurulum gerekmez.
+    /// Döner: eksik kurucu dosyaları (boş = tamam). appwiz.cpl okunamazsa None.
+    pub fn gecko_missing(&self, shared: &[PathBuf]) -> Option<Vec<String>> {
+        let files = self.addon_files("wine-gecko-");
+        if files.is_empty() {
+            return None;
+        }
+        Some(
+            files
+                .into_iter()
+                .filter(|(file, dir)| {
+                    let Some((ver, arch)) = gecko_version_arch(file) else { return false };
+                    let in_prefix = dir.join("gecko").join(&ver).join("wine_gecko").is_dir();
+                    let unpacked = format!("wine-gecko-{ver}-{arch}");
+                    let in_shared = shared.iter().any(|s| s.join(&unpacked).is_dir());
+                    !(in_prefix || in_shared)
+                })
+                .map(|(f, _)| f)
+                .collect(),
+        )
+    }
+
     /// Windows yolunu (C:\Games\x.exe) bu prefix'te Linux yoluna çevirir.
     pub fn unix_path(&self, win: &str) -> Option<PathBuf> {
         let b = win.as_bytes();
@@ -311,6 +395,45 @@ impl Prefix {
         }
         Some(p)
     }
+}
+
+/// "*d3dx9_43" / "D3DX9_43.dll" → "d3dx9_43"
+pub fn normalize_override_name(name: &str) -> String {
+    let n = name.trim_start_matches('*').to_ascii_lowercase();
+    n.strip_suffix(".dll").map(str::to_string).unwrap_or(n)
+}
+
+/// Override değeri native'i builtin'den önce mi yüklüyor ("native", "n,b", "native,builtin")?
+pub fn override_prefers_native(value: &str) -> bool {
+    value.split(',').next().is_some_and(|f| matches!(f.trim(), "native" | "n"))
+}
+
+/// "wine-gecko-2.47.4-x86_64.msi" → ("2.47.4", "x86_64")
+pub fn gecko_version_arch(file: &str) -> Option<(String, String)> {
+    let rest = file.strip_prefix("wine-gecko-")?.strip_suffix(".msi")?;
+    let (ver, arch) = rest.rsplit_once("-x86").map(|(v, a)| (v, format!("x86{a}")))?;
+    Some((ver.to_string(), arch))
+}
+
+/// Dosyada UTF-16LE "<önek>….msi" dizesini bulur (appwiz.cpl'deki eklenti adları).
+pub fn utf16_msi_name(path: &Path, name_prefix: &str) -> Option<String> {
+    let data = fs::read(path).ok()?;
+    let needle: Vec<u8> = name_prefix.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+    let mut from = 0;
+    while let Some(pos) = data[from..].windows(needle.len()).position(|w| w == needle.as_slice()) {
+        let start = from + pos;
+        let mut s = String::new();
+        let mut i = start;
+        while i + 1 < data.len() && !(data[i] == 0 && data[i + 1] == 0) && s.len() < 64 {
+            s.push(u16::from_le_bytes([data[i], data[i + 1]]) as u8 as char);
+            i += 2;
+        }
+        if s.ends_with(".msi") && s[name_prefix.len()..].starts_with(|c: char| c.is_ascii_digit()) {
+            return Some(s);
+        }
+        from = start + needle.len();
+    }
+    None
 }
 
 fn find_ebwebview(dir: &Path, depth: u32, out: &mut Vec<(PathBuf, String)>) {

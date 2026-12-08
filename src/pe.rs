@@ -5,7 +5,7 @@
 use anyhow::{Context, Result, bail};
 use object::LittleEndian as LE;
 use object::pe::{self, ImageNtHeaders32, ImageNtHeaders64};
-use object::read::pe::{ImageNtHeaders, Import, PeFile};
+use object::read::pe::{ImageNtHeaders, ImageOptionalHeader, Import, PeFile};
 use std::collections::BTreeSet;
 use std::path::Path;
 
@@ -26,6 +26,8 @@ pub struct PeInfo {
     pub imports: Vec<ImportedDll>,
     /// .NET derlemesi ise CLR metadata sürümü (örn. "v4.0.30319"); sürüm okunamazsa "?"
     pub clr_version: Option<String>,
+    /// Alt sistem sürümü (MajorSubsystemVersion.Minor): programın istediği en eski Windows (6.0 = Vista)
+    pub subsystem_version: (u16, u16),
 }
 
 pub fn read(path: &Path) -> Result<PeInfo> {
@@ -88,6 +90,10 @@ fn info<Pe: ImageNtHeaders>(f: &PeFile<Pe>, data: &[u8], is_64: bool) -> Result<
         is_dll: (chars & pe::IMAGE_FILE_DLL) != pe::FileFlags(0),
         imports,
         clr_version: clr_version(f, data),
+        subsystem_version: {
+            let oh = f.nt_headers().optional_header();
+            (oh.major_subsystem_version(), oh.minor_subsystem_version())
+        },
     })
 }
 

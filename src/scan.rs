@@ -12,7 +12,7 @@
 //!  6. Oyunla gelen kurucular (_CommonRedist, vcredist, DirectX, oalinst ...)
 
 use crate::pe::{self, PeInfo};
-use crate::prefix::{DllState, Prefix, WebView2State, find_case_insensitive};
+use crate::prefix::{DllState, Prefix, WebView2State, find_case_insensitive, normalize_override_name, override_prefers_native};
 use crate::rules::{self, Component};
 use anyhow::{Context, Result, bail};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -33,6 +33,8 @@ pub struct Finding {
     pub component: Option<&'static Component>,
     pub certainty: Certainty,
     pub reason: String,
+    /// Teşhis: DRIP'in kuramayacağı bir sorun (component None ile birlikte; eksik dosyadan ayrı gösterilir)
+    pub problem: bool,
 }
 
 #[derive(Debug)]
@@ -44,12 +46,20 @@ pub struct ScanReport {
     pub findings: Vec<Finding>,
     /// Wine'ın kendi sürümüyle karşılanan, tabloda bileşeni olan DLL'ler (bilgi)
     pub builtin_used: BTreeMap<&'static str, BTreeSet<String>>,
+    /// "dll-overrides" onarımı: DLL adı → yeni değer (None: override'ı sil)
+    pub override_fixes: BTreeMap<String, Option<String>>,
 }
 
 impl ScanReport {
     fn push(&mut self, component: Option<&'static Component>, certainty: Certainty, reason: String) {
         if !self.findings.iter().any(|f| f.reason == reason) {
-            self.findings.push(Finding { component, certainty, reason });
+            self.findings.push(Finding { component, certainty, reason, problem: false });
+        }
+    }
+
+    fn push_problem(&mut self, certainty: Certainty, reason: String) {
+        if !self.findings.iter().any(|f| f.reason == reason) {
+            self.findings.push(Finding { component: None, certainty, reason, problem: true });
         }
     }
 
@@ -119,7 +129,50 @@ fn acf_value(text: &str, key: &str) -> Option<String> {
     })
 }
 
+/// Override'ı kapalı olsa da onarılmayan DLL'ler: kullanıcılar bunları Mono/Gecko kurulum penceresini
+/// susturmak için bilerek kapatır.
+const KEEP_DISABLED: &[&str] = &["mscoree", "mshtml"];
+
+fn is_dxvk_dll(dll: &str) -> bool {
+    crate::dxvk::DXVK_DLLS.iter().any(|d| dll.eq_ignore_ascii_case(&format!("{d}.dll")))
+}
+
+/// Wine'ın Windows sürümü adı → (major, minor)
+fn winver_tuple(v: &str) -> Option<(u16, u16)> {
+    Some(match v {
+        "win11" | "win10" => (10, 0),
+        "win81" => (6, 3),
+        "win8" | "win2012" => (6, 2),
+        "win7" | "win2008r2" => (6, 1),
+        "vista" | "win2008" => (6, 0),
+        "win2003" | "winxp64" => (5, 2),
+        "winxp" => (5, 1),
+        "win2k" => (5, 0),
+        "nt40" | "nt351" | "winme" | "win98" | "win95" | "win31" | "win30" | "win20" => (4, 0),
+        _ => return None,
+    })
+}
+
+fn windows_name(v: (u16, u16)) -> &'static str {
+    match v {
+        (10, _) => "Windows 10",
+        (6, 3) => "Windows 8.1",
+        (6, 2) => "Windows 8",
+        (6, 1) => "Windows 7",
+        (6, 0) => "Windows Vista",
+        (5, 2) => "Windows Server 2003 / XP x64",
+        (5, 1) => "Windows XP",
+        (5, 0) => "Windows 2000",
+        _ => "an older Windows",
+    }
+}
+
 pub fn scan(exe: &Path, prefix: &Prefix) -> Result<ScanReport> {
+    scan_with(exe, prefix, None)
+}
+
+/// `wine`: programı çalıştıran wine (biliniyorsa; builtin DLL listesi ve gecko dizinleri için).
+pub fn scan_with(exe: &Path, prefix: &Prefix, wine: Option<&Path>) -> Result<ScanReport> {
     let exe_info = pe::read(exe).with_context(|| format!("could not read {}", exe.display()))?;
     if exe_info.is_dll {
         bail!("{} is a DLL; give the program's exe", exe.display());
@@ -134,7 +187,22 @@ pub fn scan(exe: &Path, prefix: &Prefix) -> Result<ScanReport> {
         files_scanned: 0,
         findings: Vec::new(),
         builtin_used: BTreeMap::new(),
+        override_fixes: BTreeMap::new(),
     };
+    if is_64 && !prefix.is_64bit() {
+        rep.push_problem(
+            Certainty::Certain,
+            "this is a 64-bit program and the prefix is 32-bit (WINEARCH=win32), so it cannot run here. \
+             Create a 64-bit prefix and install the program there."
+                .into(),
+        );
+        return Ok(rep);
+    }
+    let wine = crate::wineinst::WineInstall::for_prefix(&prefix.root, wine);
+    let overrides = prefix.dll_overrides();
+    // Steam/Proton, Lutris, Bottles, Heroic override'ları başlatırken ortamdan (WINEDLLOVERRIDES) verir;
+    // registry'de görünmemeleri sorun değildir (iki Proton oyununda yanlış alarm verdi).
+    let env_overrides = crate::dxvk::launcher_managed(&prefix.root);
 
     // Oyun klasöründeki dosyalar (küçük harf ad → yol)
     let mut app_files: HashMap<String, PathBuf> = HashMap::new();
@@ -227,6 +295,17 @@ pub fn scan(exe: &Path, prefix: &Prefix) -> Result<ScanReport> {
                 (false, false) => " (not loaded directly by the exe)",
                 _ => "",
             };
+            let stem = normalize_override_name(dll);
+            let ov = overrides.get(&stem);
+            if ov.is_some_and(|v| v.is_empty()) && !KEEP_DISABLED.contains(&stem.as_str()) {
+                rep.push(
+                    Some(rules::component("dll-overrides")),
+                    certainty,
+                    format!("{dll} is disabled by a DLL override, so it never loads ← {module}{delay_note}"),
+                );
+                rep.override_fixes.insert(stem.clone(), None);
+                continue;
+            }
             match prefix.dll_state(dll, is_64) {
                 DllState::Absent
                     if imp.delay
@@ -246,6 +325,26 @@ pub fn scan(exe: &Path, prefix: &Prefix) -> Result<ScanReport> {
                         DllState::Native(p) => (p, false),
                         DllState::Absent => unreachable!(),
                     };
+                    // system32'deki gerçek DLL'i wine, override yoksa kullanmaz (kendi kopyasını yükler).
+                    // winsxs'teki VC++ 2005/2008 kopyaları manifest ile yüklenir, override gerekmez.
+                    let in_winsxs = path.components().any(|c| c.as_os_str().eq_ignore_ascii_case("winsxs"));
+                    if !builtin
+                        && !in_winsxs
+                        && !env_overrides
+                        && !ov.is_some_and(|v| override_prefers_native(v))
+                        && wine.as_ref().is_some_and(|w| w.has_builtin(dll, is_64))
+                    {
+                        rep.push(
+                            Some(rules::component("dll-overrides")),
+                            // DXVK DLL'leri çoğu zaman betikten WINEDLLOVERRIDES ile açılır: yalnızca olası
+                            if component.is_some() && !is_dxvk_dll(dll) { certainty } else { Certainty::Likely },
+                            format!(
+                                "the native {dll} is installed but Wine loads its own copy instead (no DLL override) ← {module}{delay_note}"
+                            ),
+                        );
+                        rep.override_fixes.insert(stem.clone(), Some("native,builtin".into()));
+                        continue;
+                    }
                     let exports = export_cache
                         .entry(path.clone())
                         .or_insert_with(|| fs::read(&path).ok().and_then(|d| pe::export_names(&d).ok()));
@@ -284,6 +383,16 @@ pub fn scan(exe: &Path, prefix: &Prefix) -> Result<ScanReport> {
     // 2. .NET Framework
     if let Some(v) = &exe_info.clr_version {
         check_dotnet_framework(&mut rep, prefix, v);
+        // Gerçek .NET kurulu ama mscoree override'ı native değil → program Wine Mono ile çalışır
+        let native_fw = if v.starts_with("v2") || v.starts_with("v1") { prefix.dotnet2_native() } else { prefix.dotnet4_native() };
+        if native_fw && !overrides.get("mscoree").is_some_and(|o| override_prefers_native(o)) {
+            rep.push(
+                Some(rules::component("dll-overrides")),
+                Certainty::Certain,
+                "the real .NET Framework is installed but mscoree is not set to native, so the program runs on Wine Mono instead".into(),
+            );
+            rep.override_fixes.insert("mscoree".into(), Some("native".into()));
+        }
     }
 
     // 3. .NET Core / 5+
@@ -337,7 +446,67 @@ pub fn scan(exe: &Path, prefix: &Prefix) -> Result<ScanReport> {
         );
     }
 
-    // 6. Oyunla gelen kurucular
+    // 6. HTML motoru (Wine Gecko): IE bileşeni, HTML yardım, WinForms WebBrowser
+    let uses_html = modules.iter().any(|(_, i)| {
+        i.imports.iter().any(|d| matches!(d.dll.as_str(), "mshtml.dll" | "ieframe.dll" | "shdocvw.dll" | "hhctrl.ocx"))
+    }) || (exe_info.clr_version.is_some() && file_contains(exe, b"System.Windows.Forms.WebBrowser"));
+    if uses_html
+        && let Some(missing) = prefix.gecko_missing(&crate::wineinst::shared_gecko_dirs(wine.as_ref()))
+        && !missing.is_empty()
+    {
+        rep.push(
+            Some(rules::component("wine-gecko")),
+            Certainty::Likely,
+            format!("the program shows HTML (Internet Explorer engine) and the prefix lacks Wine Gecko ({})", missing.join(", ")),
+        );
+    }
+
+    // 7. Windows sürümü: exe'nin alt sistem sürümü wine'ın bu program için bildirdiğinden yeni mi
+    let exe_name = file_name(exe);
+    if let Some(wv) = prefix.effective_winver(&exe_name)
+        && let Some(have) = winver_tuple(&wv)
+        && exe_info.subsystem_version > have
+        // 5.x farkları gürültü: 64-bit exe'lerin hepsi 5.2 yazar, wine'ın 64-bit "winxp"i zaten XP x64'tür
+        && exe_info.subsystem_version.0 >= 6
+    {
+        rep.push(
+            Some(rules::component("winver")),
+            Certainty::Likely,
+            format!(
+                "the exe is built for {} or newer, but Wine reports '{wv}' to this program",
+                windows_name(exe_info.subsystem_version)
+            ),
+        );
+    }
+
+    // 8. DXVK ↔ ekran kartı
+    let uses_d3d = modules.iter().any(|(_, i)| {
+        i.imports.iter().any(|d| {
+            matches!(d.dll.as_str(), "d3d8.dll" | "d3d9.dll" | "d3d10.dll" | "d3d10_1.dll" | "d3d10core.dll" | "d3d11.dll" | "dxgi.dll")
+        })
+    }) || !crate::dxvk::log_files(&app_dir, exe.file_stem().map(|s| s.to_string_lossy()).as_deref().unwrap_or("")).is_empty();
+    if uses_d3d {
+        match crate::dxvk::assess(prefix, exe, is_64) {
+            Some(crate::dxvk::Assessment::Incompatible { current, reason, suggest, .. }) => rep.push(
+                Some(rules::component("dxvk")),
+                Certainty::Certain,
+                format!(
+                    "{} is incompatible with your graphics card: {reason} → DXVK {suggest}",
+                    current.map(|v| format!("DXVK {v}")).unwrap_or_else(|| "DXVK".into())
+                ),
+            ),
+            Some(crate::dxvk::Assessment::NoVulkan { reason }) => rep.push_problem(
+                Certainty::Certain,
+                format!(
+                    "Vulkan could not start ({reason}). Install the Vulkan driver for your graphics card \
+                     (the 32-bit one too for 32-bit games); changing DXVK will not help."
+                ),
+            ),
+            None => {}
+        }
+    }
+
+    // 9. Oyunla gelen kurucular
     check_bundled_redists(&mut rep, prefix, &app_dir, is_64);
 
     rep.findings.sort_by_key(|f| f.certainty);

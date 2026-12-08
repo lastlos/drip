@@ -423,6 +423,10 @@ struct ScanView {
     report: ScanReport,
     runner: String,
     selected: Vec<(&'static str, bool)>,
+    /// Programın kullandığı DXVK: None = yok, Some(None) = var ama sürüm okunamadı
+    dxvk: Option<Option<String>>,
+    /// Elle DXVK sürümü seçimi
+    dxvk_pick: String,
 }
 
 /// Onay penceresindeki plan: adımlar ve (kurulumu engellemeyen) uyarı.
@@ -646,7 +650,7 @@ impl App {
         });
     }
 
-    fn compute_plan(&self, ids: Vec<&'static str>, prefix: PathBuf, wine: Option<PathBuf>) {
+    fn compute_plan(&self, ids: Vec<&'static str>, prefix: PathBuf, wine: Option<PathBuf>, exe: Option<PathBuf>) {
         let tx = self.tx.clone();
         let ctx = self.ctx.clone();
         std::thread::spawn(move || {
@@ -657,7 +661,7 @@ impl App {
                 let pfx = Prefix::new(&prefix);
                 let src = if wine.is_some() { "the Wine this program runs with" } else { "" };
                 let runner = install::choose_runner(&prefix, wine, src).map_err(|e| format!("{e:#}"))?;
-                let steps = install::plan(&comps, &pfx, &verbs, &runner);
+                let steps = install::plan_for(&comps, &pfx, &verbs, &runner, exe.as_deref());
                 let runnable = steps.iter().any(|s| !matches!(s.action, Action::Unavailable(_)));
                 Ok(PlanText {
                     steps: steps
@@ -1050,8 +1054,12 @@ impl App {
         let Some(v) = &mut self.view else { return };
         let comps = v.report.components();
         let required = comps.iter().filter(|(_, c)| *c == Certainty::Certain).count();
+        // DRIP'in düzeltemediği sorunlar da listede kart olarak görünür (ör. 32-bit prefix, Vulkan sürücüsü)
+        let problems: Vec<(String, Certainty)> =
+            v.report.findings.iter().filter(|f| f.problem).map(|f| (f.reason.clone(), f.certainty)).collect();
         let n_sel = v.selected.iter().filter(|(_, on)| *on).count();
         let mut install_clicked = false;
+        let mut dxvk_switch: Option<String> = None;
         let mut again = false;
         let p = pal();
 
@@ -1086,16 +1094,18 @@ impl App {
                 let game = exe_name.trim_end_matches(".exe").trim_end_matches(".EXE").to_string();
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    let shown = if required > 0 { required } else { comps.len() };
-                    let col = if required > 0 {
+                    let only_problems = comps.is_empty() && !problems.is_empty();
+                    let shown = if only_problems { problems.len() } else if required > 0 { required } else { comps.len() };
+                    let col = if required > 0 || only_problems {
                         p.wine_text
                     } else if comps.is_empty() {
                         p.ok
                     } else {
                         p.ink
                     };
-                    let big = if comps.is_empty() { icon::CHECK.to_string() } else { shown.to_string() };
-                    if comps.is_empty() {
+                    let all_clear = comps.is_empty() && problems.is_empty();
+                    let big = if all_clear { icon::CHECK.to_string() } else { shown.to_string() };
+                    if all_clear {
                         ui.label(glyph(&big, 96.0, col));
                     } else {
                         ui.label(RichText::new(big).size(120.0).family(bold()).color(col));
@@ -1104,7 +1114,12 @@ impl App {
                     ui.vertical(|ui| {
                         ui.add_space(26.0);
                         let plural = shown != 1;
-                        let (head, body) = if comps.is_empty() {
+                        let (head, body) = if only_problems {
+                            (
+                                t(if plural { "problems found" } else { "problem found" }).to_string(),
+                                t("DRIP cannot fix this by itself; the card below says what to do.").to_string(),
+                            )
+                        } else if comps.is_empty() {
                             (tf("{} has everything it needs", &[&game]), t("Nothing to install in this prefix.").to_string())
                         } else if required > 0 {
                             (
@@ -1159,6 +1174,22 @@ impl App {
                     });
                     ui.add_space(6.0);
                 }
+                for (reason, cert) in &problems {
+                    card(ui, |ui| {
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 4.0;
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(t("Problem")).size(17.0).family(bold()));
+                                match cert {
+                                    Certainty::Certain => pill(ui, "Can't fix", p.wine_text),
+                                    Certainty::Likely => pill(ui, "Maybe", p.warn),
+                                }
+                            });
+                            ui.add(egui::Label::new(RichText::new(glyphs(reason)).size(13.5).color(p.muted)).wrap());
+                        });
+                    });
+                    ui.add_space(6.0);
+                }
                 ui.add_space(10.0);
                 egui::CollapsingHeader::new(RichText::new(t("Details")).family(bold())).id_salt("details").show(ui, |ui| {
                     egui::Grid::new("meta").num_columns(2).spacing([18.0, 6.0]).show(ui, |ui| {
@@ -1180,7 +1211,32 @@ impl App {
                     });
                 });
 
-            let unknown: Vec<_> = v.report.findings.iter().filter(|f| f.component.is_none()).collect();
+            // Elle DXVK sürümü (ekran kartı yeni DXVK ile sorun çıkarırsa)
+            if v.dxvk.is_some() || comps.iter().any(|(c, _)| c.id == "dxvk") {
+                ui.add_space(8.0);
+                let flagged = comps.iter().any(|(c, _)| c.id == "dxvk");
+                egui::CollapsingHeader::new(RichText::new(t("DXVK version")).family(bold())).id_salt("dxvk").default_open(flagged).show(ui, |ui| {
+                    let cur = match &v.dxvk {
+                        Some(Some(ver)) => ver.clone(),
+                        Some(None) => t("installed, version unknown").to_string(),
+                        None => t("not installed").to_string(),
+                    };
+                    muted(ui, tf("In use: {}", &[&cur]));
+                    muted(ui, "If the game broke after a DXVK update, pick an older version. The old files are backed up.");
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        egui::ComboBox::from_id_salt("dxvk-version").selected_text(v.dxvk_pick.clone()).show_ui(ui, |ui| {
+                            for ver in drip::dxvk::KNOWN_VERSIONS.iter().rev() {
+                                ui.selectable_value(&mut v.dxvk_pick, ver.to_string(), *ver);
+                            }
+                        });
+                        if secondary(ui, !job_running, "Switch DXVK").clicked() {
+                            dxvk_switch = Some(v.dxvk_pick.clone());
+                        }
+                    });
+                });
+            }
+            let unknown: Vec<_> = v.report.findings.iter().filter(|f| f.component.is_none() && !f.problem).collect();
             if !unknown.is_empty() {
                 ui.add_space(8.0);
                 egui::CollapsingHeader::new(RichText::new(tf("Other findings ({})", &[&unknown.len()])).family(bold()))
@@ -1222,6 +1278,26 @@ impl App {
                 self.auto_click = None;
             }
         }
+        if let Some(ver) = dxvk_switch {
+            let mut args = vec!["dxvk".to_string(), v.report.exe.display().to_string(), "--prefix".into()];
+            args.push(v.target.prefix.display().to_string());
+            args.extend(["--install".to_string(), ver.clone()]);
+            if let Some(w) = &v.target.wine {
+                args.push("--wine".into());
+                args.push(w.display().to_string());
+            }
+            args.push("--yes".into());
+            let pfx = Prefix::new(&v.target.prefix);
+            let step = install::Step {
+                component: drip::rules::component("dxvk"),
+                action: install::dxvk_action(&pfx, &v.report.exe, Some(&ver)),
+            };
+            let plan = PlanText { steps: vec![format!("{}  —  {}", step.component.name, glyphs(&step.describe()))], warning: None };
+            let busy = busy_in_prefix(&self.procs, &v.target.prefix);
+            self.rescan_after_job = Some((self.exe_input.clone(), Some(v.target.prefix.clone())));
+            self.install_names = vec![format!("DXVK {ver}")];
+            self.confirm = Some(Confirm::Install { args, plan: Some(Ok(plan)), busy });
+        }
         if install_clicked {
             let ids: Vec<&'static str> = v.selected.iter().filter(|(_, on)| *on).map(|(id, _)| *id).collect();
             let mut args = vec!["fix".to_string()];
@@ -1231,6 +1307,9 @@ impl App {
             }
             args.push("--prefix".into());
             args.push(v.target.prefix.display().to_string());
+            // Windows sürümü ve DXVK onarımı programa özeldir
+            args.push("--exe".into());
+            args.push(v.report.exe.display().to_string());
             if let Some(w) = &v.target.wine {
                 args.push("--wine".into());
                 args.push(w.display().to_string());
@@ -1241,8 +1320,9 @@ impl App {
             self.install_names = comps.iter().filter(|(c, _)| ids.contains(&c.id)).map(|(c, _)| c.name.to_string()).collect();
             let prefix = v.target.prefix.clone();
             let wine = v.target.wine.clone();
+            let exe = v.report.exe.clone();
             self.confirm = Some(Confirm::Install { args, plan: None, busy });
-            self.compute_plan(ids, prefix, wine);
+            self.compute_plan(ids, prefix, wine, Some(exe));
         }
     }
 
@@ -1857,14 +1937,17 @@ fn load_png(ctx: &egui::Context, name: &str, bytes: &[u8]) -> egui::TextureHandl
 
 fn scan_target(t: &str, prefix: Option<PathBuf>) -> Result<ScanView, String> {
     let target = target::resolve(t, prefix).map_err(|e| format!("{e:#}"))?;
-    let report = drip::scan::scan(&target.exe, &Prefix::new(&target.prefix)).map_err(|e| format!("{e:#}"))?;
+    let report = drip::scan::scan_with(&target.exe, &Prefix::new(&target.prefix), target.wine.as_deref())
+        .map_err(|e| format!("{e:#}"))?;
     let source = if target.wine.is_some() { "wine of the running process" } else { "" };
     let runner = match install::choose_runner(&target.prefix, target.wine.clone(), source) {
         Ok(r) => r.describe(),
         Err(e) => format!("cannot install: {e:#}"),
     };
     let selected = report.components().iter().map(|(c, cert)| (c.id, *cert == Certainty::Certain)).collect();
-    Ok(ScanView { target, report, runner, selected })
+    let dxvk = drip::dxvk::effective(&Prefix::new(&target.prefix), &target.exe, report.is_64).map(|(v, _)| v);
+    let dxvk_pick = drip::dxvk::LEGACY_VERSION.to_string();
+    Ok(ScanView { target, report, runner, selected, dxvk, dxvk_pick })
 }
 
 /// Kurulamayan plan adımı (Action::Unavailable metni)

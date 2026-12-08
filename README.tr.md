@@ -25,6 +25,8 @@ DRIP eksik olanı bulur. Programı çalıştırmadan dosyalarını okur ya da ç
   - XNA
   - Unity eklentileri
   - oyunla gelen kurulum dosyaları
+- **Ayar sorunları da taranır.** Wine Gecko (web sayfası/HTML yardım gösteren programlar), bozuk DLL override'ları (kurulu ama Wine'ın yok saydığı runtime ya da kapatılmış DLL), programın istediğinden eski Windows sürümü ve ekran kartının çalıştıramadığı DXVK sürümü. DRIP'in düzeltemeyeceği sorunlar (32-bit prefix'te 64-bit program, Vulkan sürücüsü eksik) da ne yapılacağıyla listede gösterilir.
+- **DXVK sürümü.** Bir DXVK güncellemesi oyunu ekran kartında bozduysa `drip dxvk` (ya da uygulama) eski bir DXVK'ye geçer. Düz Wine'da `system32`'ye, DXVK'yi her açılışta yenileyen başlatıcılarda (Steam, Lutris …) oyunun yanına kurulur; eski dosyalar yedeklenir.
 - **Log analizi.** DRIP, Wine/Proton logundaki şu izleri bileşenlere çevirir:
   - `not found` DLL'ler
   - uygulanmamış fonksiyonlar
