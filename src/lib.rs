@@ -2,7 +2,8 @@
 
 pub mod backup;
 pub mod config;
-pub mod dxvk;
+pub mod gfx;
+pub mod cpu;
 pub mod install;
 pub mod launchers;
 pub mod log;

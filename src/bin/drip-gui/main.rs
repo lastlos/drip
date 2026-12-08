@@ -423,10 +423,18 @@ struct ScanView {
     report: ScanReport,
     runner: String,
     selected: Vec<(&'static str, bool)>,
-    /// Programın kullandığı DXVK: None = yok, Some(None) = var ama sürüm okunamadı
-    dxvk: Option<Option<String>>,
-    /// Elle DXVK sürümü seçimi
-    dxvk_pick: String,
+    /// Grafik katmanları (DXVK, vkd3d-proton): yalnızca programla ilgili olanlar
+    gfx: Vec<GfxRow>,
+}
+
+struct GfxRow {
+    layer: drip::gfx::Layer,
+    /// Programın kullandığı sürüm: None = kullanılmıyor (Wine'ın kendisi), Some(None) = var ama sürüm bilinmiyor
+    current: Option<Option<String>>,
+    /// Tarama bu katmanı uyumsuz buldu
+    flagged: bool,
+    /// Elle seçilen sürüm (gfx::WINE_OWN: kapat)
+    pick: String,
 }
 
 /// Onay penceresindeki plan: adımlar ve (kurulumu engellemeyen) uyarı.
@@ -1059,7 +1067,7 @@ impl App {
             v.report.findings.iter().filter(|f| f.problem).map(|f| (f.reason.clone(), f.certainty)).collect();
         let n_sel = v.selected.iter().filter(|(_, on)| *on).count();
         let mut install_clicked = false;
-        let mut dxvk_switch: Option<String> = None;
+        let mut gfx_switch: Option<(drip::gfx::Layer, String)> = None;
         let mut again = false;
         let p = pal();
 
@@ -1211,29 +1219,39 @@ impl App {
                     });
                 });
 
-            // Elle DXVK sürümü (ekran kartı yeni DXVK ile sorun çıkarırsa)
-            if v.dxvk.is_some() || comps.iter().any(|(c, _)| c.id == "dxvk") {
+            // Grafik katmanları: elle sürüm değiştirme ya da kapatma (ekran kartı yeni sürümle sorun çıkarırsa)
+            if !v.gfx.is_empty() {
                 ui.add_space(8.0);
-                let flagged = comps.iter().any(|(c, _)| c.id == "dxvk");
-                egui::CollapsingHeader::new(RichText::new(t("DXVK version")).family(bold())).id_salt("dxvk").default_open(flagged).show(ui, |ui| {
-                    let cur = match &v.dxvk {
-                        Some(Some(ver)) => ver.clone(),
-                        Some(None) => t("installed, version unknown").to_string(),
-                        None => t("not installed").to_string(),
-                    };
-                    muted(ui, tf("In use: {}", &[&cur]));
-                    muted(ui, "If the game broke after a DXVK update, pick an older version. The old files are backed up.");
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        egui::ComboBox::from_id_salt("dxvk-version").selected_text(v.dxvk_pick.clone()).show_ui(ui, |ui| {
-                            for ver in drip::dxvk::KNOWN_VERSIONS.iter().rev() {
-                                ui.selectable_value(&mut v.dxvk_pick, ver.to_string(), *ver);
+                let flagged = v.gfx.iter().any(|g| g.flagged);
+                egui::CollapsingHeader::new(RichText::new(t("Graphics layers")).family(bold())).id_salt("gfx").default_open(flagged).show(ui, |ui| {
+                    muted(ui, "These translate Direct3D to Vulkan. If the game broke after an update or your graphics card is older, pick an older version, or Wine's own (slower, no Vulkan 1.3 needed). The old files are backed up.");
+                    for g in &mut v.gfx {
+                        ui.add_space(6.0);
+                        let cur = match &g.current {
+                            Some(Some(ver)) => ver.clone(),
+                            Some(None) => t("version unknown").to_string(),
+                            None => t("off — Wine's own").to_string(),
+                        };
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new(format!("{} ({})", g.layer.name(), g.layer.api())).family(bold()));
+                            if g.flagged {
+                                pill(ui, "Incompatible", pal().wine_text);
                             }
                         });
-                        if secondary(ui, !job_running, "Switch DXVK").clicked() {
-                            dxvk_switch = Some(v.dxvk_pick.clone());
-                        }
-                    });
+                        muted(ui, tf("In use: {}", &[&cur]));
+                        let label = |ver: &str| if ver == drip::gfx::WINE_OWN { t("Wine's own (turn off)").to_string() } else { ver.to_string() };
+                        ui.horizontal(|ui| {
+                            egui::ComboBox::from_id_salt(("gfx-version", g.layer.id())).selected_text(label(&g.pick)).show_ui(ui, |ui| {
+                                for ver in g.layer.known_versions().iter().rev() {
+                                    ui.selectable_value(&mut g.pick, ver.to_string(), *ver);
+                                }
+                                ui.selectable_value(&mut g.pick, drip::gfx::WINE_OWN.to_string(), label(drip::gfx::WINE_OWN));
+                            });
+                            if secondary(ui, !job_running, "Switch").clicked() {
+                                gfx_switch = Some((g.layer, g.pick.clone()));
+                            }
+                        });
+                    }
                 });
             }
             let unknown: Vec<_> = v.report.findings.iter().filter(|f| f.component.is_none() && !f.problem).collect();
@@ -1278,10 +1296,11 @@ impl App {
                 self.auto_click = None;
             }
         }
-        if let Some(ver) = dxvk_switch {
-            let mut args = vec!["dxvk".to_string(), v.report.exe.display().to_string(), "--prefix".into()];
+        if let Some((layer, ver)) = gfx_switch {
+            let flag = if layer == drip::gfx::Layer::Dxvk { "--dxvk" } else { "--vkd3d" };
+            let mut args = vec!["graphics".to_string(), v.report.exe.display().to_string(), "--prefix".into()];
             args.push(v.target.prefix.display().to_string());
-            args.extend(["--install".to_string(), ver.clone()]);
+            args.extend([flag.to_string(), ver.clone()]);
             if let Some(w) = &v.target.wine {
                 args.push("--wine".into());
                 args.push(w.display().to_string());
@@ -1289,13 +1308,13 @@ impl App {
             args.push("--yes".into());
             let pfx = Prefix::new(&v.target.prefix);
             let step = install::Step {
-                component: drip::rules::component("dxvk"),
-                action: install::dxvk_action(&pfx, &v.report.exe, Some(&ver)),
+                component: drip::rules::component(layer.id()),
+                action: install::gfx_action(layer, &pfx, &v.report.exe, Some(&ver)),
             };
             let plan = PlanText { steps: vec![format!("{}  —  {}", step.component.name, glyphs(&step.describe()))], warning: None };
             let busy = busy_in_prefix(&self.procs, &v.target.prefix);
             self.rescan_after_job = Some((self.exe_input.clone(), Some(v.target.prefix.clone())));
-            self.install_names = vec![format!("DXVK {ver}")];
+            self.install_names = vec![drip::gfx::version_label(layer, &ver)];
             self.confirm = Some(Confirm::Install { args, plan: Some(Ok(plan)), busy });
         }
         if install_clicked {
@@ -1945,9 +1964,27 @@ fn scan_target(t: &str, prefix: Option<PathBuf>) -> Result<ScanView, String> {
         Err(e) => format!("cannot install: {e:#}"),
     };
     let selected = report.components().iter().map(|(c, cert)| (c.id, *cert == Certainty::Certain)).collect();
-    let dxvk = drip::dxvk::effective(&Prefix::new(&target.prefix), &target.exe, report.is_64).map(|(v, _)| v);
-    let dxvk_pick = drip::dxvk::LEGACY_VERSION.to_string();
-    Ok(ScanView { target, report, runner, selected, dxvk, dxvk_pick })
+    let pfx = Prefix::new(&target.prefix);
+    let gfx = drip::gfx::Layer::ALL
+        .into_iter()
+        .filter_map(|layer| {
+            let current = drip::gfx::effective(layer, &pfx, &target.exe, report.is_64).map(|(v, _)| v);
+            let flagged = report.findings.iter().any(|f| f.component.is_some_and(|c| c.id == layer.id()));
+            let uses = match layer {
+                drip::gfx::Layer::Dxvk => report.uses_d3d,
+                drip::gfx::Layer::Vkd3d => report.uses_d3d12,
+            };
+            if !(uses || flagged || current.is_some()) {
+                return None;
+            }
+            let pick = match drip::gfx::assess(layer, &pfx, &target.exe, report.is_64, None) {
+                Some(drip::gfx::Assessment::Incompatible { suggest, .. }) => suggest,
+                _ => layer.legacy_version().to_string(),
+            };
+            Some(GfxRow { layer, current, flagged, pick })
+        })
+        .collect();
+    Ok(ScanView { target, report, runner, selected, gfx })
 }
 
 /// Kurulamayan plan adımı (Action::Unavailable metni)

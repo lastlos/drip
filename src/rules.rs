@@ -104,7 +104,8 @@ pub static COMPONENTS: &[Component] = &[
     // Paket değil, prefix ayarı onarımı (registry); yedekle geri alınır
     Component { id: "dll-overrides", name: "DLL overrides", installer: Installer::Custom },
     Component { id: "winver", name: "Windows version for this program", installer: Installer::Custom },
-    Component { id: "dxvk", name: "DXVK (Direct3D on Vulkan)", installer: Installer::Custom },
+    Component { id: "dxvk", name: "DXVK (Direct3D 8-11 on Vulkan)", installer: Installer::Custom },
+    Component { id: "vkd3d-proton", name: "vkd3d-proton (Direct3D 12 on Vulkan)", installer: Installer::Custom },
 ];
 
 pub fn find_component(id: &str) -> Option<&'static Component> {

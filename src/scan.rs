@@ -48,6 +48,9 @@ pub struct ScanReport {
     pub builtin_used: BTreeMap<&'static str, BTreeSet<String>>,
     /// "dll-overrides" onarımı: DLL adı → yeni değer (None: override'ı sil)
     pub override_fixes: BTreeMap<String, Option<String>>,
+    /// Program Direct3D 8–11 kullanıyor (DXVK'nin alanı) / Direct3D 12 kullanıyor (vkd3d-proton'un alanı)
+    pub uses_d3d: bool,
+    pub uses_d3d12: bool,
 }
 
 impl ScanReport {
@@ -134,7 +137,8 @@ fn acf_value(text: &str, key: &str) -> Option<String> {
 const KEEP_DISABLED: &[&str] = &["mscoree", "mshtml"];
 
 fn is_dxvk_dll(dll: &str) -> bool {
-    crate::dxvk::DXVK_DLLS.iter().any(|d| dll.eq_ignore_ascii_case(&format!("{d}.dll")))
+    use crate::gfx::Layer;
+    Layer::ALL.iter().flat_map(|l| l.dlls()).any(|d| dll.eq_ignore_ascii_case(&format!("{d}.dll")))
 }
 
 /// Wine'ın Windows sürümü adı → (major, minor)
@@ -188,6 +192,8 @@ pub fn scan_with(exe: &Path, prefix: &Prefix, wine: Option<&Path>) -> Result<Sca
         findings: Vec::new(),
         builtin_used: BTreeMap::new(),
         override_fixes: BTreeMap::new(),
+        uses_d3d: false,
+        uses_d3d12: false,
     };
     if is_64 && !prefix.is_64bit() {
         rep.push_problem(
@@ -202,7 +208,7 @@ pub fn scan_with(exe: &Path, prefix: &Prefix, wine: Option<&Path>) -> Result<Sca
     let overrides = prefix.dll_overrides();
     // Steam/Proton, Lutris, Bottles, Heroic override'ları başlatırken ortamdan (WINEDLLOVERRIDES) verir;
     // registry'de görünmemeleri sorun değildir (iki Proton oyununda yanlış alarm verdi).
-    let env_overrides = crate::dxvk::launcher_managed(&prefix.root);
+    let env_overrides = crate::gfx::launcher_managed(&prefix.root);
 
     // Oyun klasöründeki dosyalar (küçük harf ad → yol)
     let mut app_files: HashMap<String, PathBuf> = HashMap::new();
@@ -479,30 +485,48 @@ pub fn scan_with(exe: &Path, prefix: &Prefix, wine: Option<&Path>) -> Result<Sca
         );
     }
 
-    // 8. DXVK ↔ ekran kartı
-    let uses_d3d = modules.iter().any(|(_, i)| {
-        i.imports.iter().any(|d| {
-            matches!(d.dll.as_str(), "d3d8.dll" | "d3d9.dll" | "d3d10.dll" | "d3d10_1.dll" | "d3d10core.dll" | "d3d11.dll" | "dxgi.dll")
-        })
-    }) || !crate::dxvk::log_files(&app_dir, exe.file_stem().map(|s| s.to_string_lossy()).as_deref().unwrap_or("")).is_empty();
-    if uses_d3d {
-        match crate::dxvk::assess(prefix, exe, is_64) {
-            Some(crate::dxvk::Assessment::Incompatible { current, reason, suggest, .. }) => rep.push(
-                Some(rules::component("dxvk")),
+    // 8. Grafik katmanları (DXVK, vkd3d-proton) ↔ ekran kartı
+    use crate::gfx::{Assessment, Layer};
+    let imports_any = |names: &[&str]| modules.iter().any(|(_, i)| i.imports.iter().any(|d| names.contains(&d.dll.as_str())));
+    let stem = exe.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    rep.uses_d3d = imports_any(&["d3d8.dll", "d3d9.dll", "d3d10.dll", "d3d10_1.dll", "d3d10core.dll", "d3d11.dll", "dxgi.dll"])
+        || !crate::gfx::log_files(&app_dir, &stem).is_empty();
+    rep.uses_d3d12 = imports_any(&["d3d12.dll"]);
+    let mut no_vulkan_told = false;
+    for layer in Layer::ALL {
+        let relevant = match layer {
+            Layer::Dxvk => rep.uses_d3d,
+            Layer::Vkd3d => rep.uses_d3d12,
+        };
+        if !relevant {
+            continue;
+        }
+        match crate::gfx::assess(layer, prefix, exe, is_64, None) {
+            Some(Assessment::Incompatible { current, reason, suggest, .. }) => rep.push(
+                Some(rules::component(layer.id())),
                 Certainty::Certain,
                 format!(
-                    "{} is incompatible with your graphics card: {reason} → DXVK {suggest}",
-                    current.map(|v| format!("DXVK {v}")).unwrap_or_else(|| "DXVK".into())
+                    "{} is incompatible with your graphics card: {reason} → {}",
+                    current.map(|v| format!("{} {v}", layer.name())).unwrap_or_else(|| layer.name().into()),
+                    crate::gfx::version_label(layer, &suggest)
                 ),
             ),
-            Some(crate::dxvk::Assessment::NoVulkan { reason }) => rep.push_problem(
-                Certainty::Certain,
-                format!(
-                    "Vulkan could not start ({reason}). Install the Vulkan driver for your graphics card \
-                     (the 32-bit one too for 32-bit games); changing DXVK will not help."
-                ),
-            ),
-            None => {}
+            Some(Assessment::NoVulkan { reason }) if !no_vulkan_told => {
+                no_vulkan_told = true;
+                rep.push_problem(
+                    Certainty::Certain,
+                    format!(
+                        "Vulkan could not start ({reason}). Install the Vulkan driver for your graphics card \
+                         (the 32-bit one too for 32-bit games); changing DXVK/vkd3d-proton will not help."
+                    ),
+                )
+            }
+            _ => {}
+        }
+    }
+    if rep.uses_d3d || rep.uses_d3d12 {
+        for issue in crate::gfx::hardware_issues(exe) {
+            rep.push_problem(Certainty::Certain, issue);
         }
     }
 

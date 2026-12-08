@@ -54,8 +54,8 @@ pub struct Report {
     pub messages: Vec<Evidence>,
     /// DRIP'in kuramayacağı/ayarlayamayacağı sorunlar (Vulkan sürücüsü, 32/64-bit uyuşmazlığı …)
     pub problems: Vec<Evidence>,
-    /// DXVK satırlarının birikimi (bir kartın atlanması tek başına sorun değildir)
-    pub dxvk: crate::dxvk::LogVerdict,
+    /// DXVK / vkd3d-proton satırlarının birikimi (bir kartın atlanması tek başına sorun değildir)
+    pub gfx: crate::gfx::GfxLog,
     pub lines_read: usize,
 }
 
@@ -130,6 +130,8 @@ static RE_WINVER: LazyLock<Regex> = LazyLock::new(|| {
 });
 static RE_GECKO: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"Could not find Wine Gecko").unwrap());
 static RE_BAD_EXE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"Bad EXE format for (.+?)\.?\s*$").unwrap());
+/// İşlemcinin desteklemediği komut (çoğunlukla AVX/AVX2)
+static RE_ILLEGAL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"Unhandled illegal instruction at address").unwrap());
 
 static RE_HOSTFXR: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)required library hostfxr\.dll could not be found").unwrap());
@@ -292,23 +294,43 @@ pub fn analyze_line(report: &mut Report, line_no: usize, line: &str) {
         }));
         return;
     }
-    if report.dxvk.feed(line) {
-        match report.dxvk.problem() {
-            Some(crate::dxvk::Problem::NoVulkan { reason }) => report.add_problem(ev(Symptom::Problem {
+    if RE_ILLEGAL.is_match(line) {
+        report.add_problem(ev(Symptom::Problem { text: crate::cpu::illegal_instruction_text(None) }));
+        return;
+    }
+    if report.gfx.feed(line) {
+        use crate::gfx::{Layer, Problem};
+        if let Some(reason) = report.gfx.no_vulkan.clone() {
+            report.add_problem(ev(Symptom::Problem {
                 text: format!(
                     "Vulkan could not start ({reason}). Install the Vulkan driver for your graphics card, \
-                     including the 32-bit one for 32-bit games; a DXVK version change will not help."
+                     including the 32-bit one for 32-bit games; changing the DXVK/vkd3d-proton version will not help."
                 ),
-            })),
-            Some(crate::dxvk::Problem::Incompatible { reason, needs_vulkan_13 }) => {
-                let suggest = crate::dxvk::recommend(report.dxvk.version.as_deref(), needs_vulkan_13);
-                let ver = report.dxvk.version.as_deref().map(|v| format!("DXVK {v}")).unwrap_or_else(|| "DXVK".into());
+            }));
+        }
+        if let Some(fl) = report.gfx.feature_level.clone() {
+            report.add_problem(ev(Symptom::Problem {
+                text: format!(
+                    "the game needs Direct3D feature level {}, which this graphics card (or its driver) cannot provide",
+                    fl.trim_start_matches("D3D_FEATURE_LEVEL_").replace('_', ".")
+                ),
+            }));
+        }
+        for layer in Layer::ALL {
+            let l = report.gfx.layer(layer);
+            if let Some(Problem::Incompatible { reason, needs_vulkan_13 }) = l.problem(layer) {
+                let suggest = crate::gfx::recommend(layer, l.version.as_deref(), needs_vulkan_13);
+                let ver = l.version.as_deref().map(|v| format!("{} {v}", layer.name())).unwrap_or_else(|| layer.name().into());
                 report.add(
-                    rules::component("dxvk"),
-                    ev(Symptom::Problem { text: format!("{ver} is incompatible with the graphics card: {reason} — try DXVK {suggest}") }),
+                    rules::component(layer.id()),
+                    ev(Symptom::Problem {
+                        text: format!(
+                            "{ver} is incompatible with the graphics card: {reason} — try {}",
+                            crate::gfx::version_label(layer, &suggest)
+                        ),
+                    }),
                 );
             }
-            None => {}
         }
         return;
     }
@@ -473,6 +495,17 @@ mod tests {
         let r = run("err:   DxvkInstance::createInstance: Failed to create Vulkan instance\n");
         assert!(r.detections.is_empty());
         assert_eq!(r.problems.len(), 1);
+        // vkd3d-proton (stderr, "%04x:seviye:fonksiyon:" biçimi) ve işlemci
+        let r = run(concat!(
+            "0124:warn:vkd3d_select_physical_device: Physical device 0 does not support required Vulkan version, ignoring.\n",
+            "0124:err:vkd3d_select_physical_device: No physical device available.\n",
+            // gerçek wine 9 çıktısı
+            "wine: Unhandled illegal instruction at address 0000000140001450 (thread 00cc), starting debugger...\n",
+        ));
+        let ids: Vec<_> = r.detections.iter().map(|d| d.component.id).collect();
+        assert_eq!(ids, ["vkd3d-proton"]);
+        assert!(matches!(&r.detections[0].evidence[0].symptom, Symptom::Problem { text } if text.contains("vkd3d-proton 2.8")));
+        assert!(matches!(&r.problems[0].symptom, Symptom::Problem { text } if text.contains("illegal processor instruction")));
         // Sorunsuz DXVK logu ve sıradan pencereler yanlış alarm vermez
         let r = run(concat!(
             "info:  DXVK: v2.1-5-g08118131\n",

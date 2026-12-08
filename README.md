@@ -28,15 +28,17 @@ DRIP finds the missing runtime. It reads the program's files without running it,
   - Wine Gecko (the HTML engine) for programs that show web pages or HTML help
   - broken DLL overrides: an installed runtime Wine ignores, or a DLL switched off
   - a program built for a newer Windows than the one Wine reports to it
-  - a DXVK version your graphics card cannot run (from DXVK's own log or the card's Vulkan version)
+  - a DXVK or vkd3d-proton version your graphics card cannot run (from DXVK's own log, the run log or the card's Vulkan version)
+  - graphics card limits: a Direct3D feature level the card cannot provide, or a game that ran on the integrated/software GPU instead of the fast one
   - problems DRIP cannot fix, such as a 64-bit program in a 32-bit prefix or a missing Vulkan driver, are still listed with what to do
 - **Log analysis.** DRIP turns these traces in a Wine/Proton log into components:
   - `not found` DLLs
   - unimplemented functions
   - the text of error dialogs (missing DLL/OCX, .NET versions, "requires Windows 10")
-  - Wine Gecko, DXVK and Vulkan errors
+  - Wine Gecko, DXVK, vkd3d-proton and Vulkan errors
+  - crashes on an illegal CPU instruction (usually a game that needs AVX/AVX2), checked against your CPU
 - **Repairs, not just packages.** DLL overrides are fixed, and the Windows version is raised for that one program only (other programs in the prefix are not affected).
-- **DXVK versions.** If a DXVK update broke a game on your graphics card, `drip dxvk` (or the app) switches to an older DXVK. Plain Wine prefixes get it in `system32`; for Steam, Lutris and other launchers that replace DXVK on every start, it goes next to the game. The old files are backed up.
+- **Graphics layers.** DXVK (Direct3D 8–11) and vkd3d-proton (Direct3D 12) translate Direct3D to Vulkan. If an update broke a game on your graphics card, `drip graphics` (or the app) switches to an older version, or turns the layer off so Wine's own Direct3D is used (slower, but needs no Vulkan 1.3). Plain Wine prefixes get it in `system32`; for Steam, Lutris and other launchers that replace these files on every start, it goes next to the game. The old files are backed up.
 - **Run wrapper.** `drip run -- %command%` watches a game launched from Steam, Lutris or Heroic and reports what is missing when the game exits.
 - **The right Wine.** DRIP always installs with the Wine or Proton that created the prefix. It reads that from:
   - Proton `config_info` (Steam and umu)
@@ -138,9 +140,9 @@ The app is available in English, Turkish and Russian. It follows your system lan
 | `drip fix game.exe` | Shows what is missing, asks, backs up the registry, installs and checks |
 | `drip fix --last` | Installs what the last `drip run` found missing |
 | `drip fix -c webview2 --prefix ~/pfx` | Installs a single component (`drip fix --list` shows all of them) |
-| `drip dxvk game.exe` | Shows the DXVK in use, the graphics card's Vulkan version and whether they fit |
-| `drip dxvk game.exe --install 1.10.3` | Switches DXVK (old DLLs are backed up; `drip dxvk --list` shows versions) |
-| `drip restore --prefix ~/pfx` | Restores the registry (and DLLs replaced by `drip dxvk`) from before the last change (`--list` shows all backups) |
+| `drip graphics game.exe` | Shows the DXVK / vkd3d-proton in use, the graphics card's Vulkan version and whether they fit |
+| `drip graphics game.exe --dxvk 1.10.3` | Switches DXVK (`--vkd3d 2.8` for vkd3d-proton, `wine` turns either off; old DLLs are backed up; `--list` shows versions) |
+| `drip restore --prefix ~/pfx` | Restores the registry (and DLLs replaced by `drip graphics`) from before the last change (`--list` shows all backups) |
 | `drip backup --prefix ~/pfx` | Backs up a prefix's registry by hand |
 | `drip config [KEY [VALUE]]` | Shows or changes settings (the same file the app uses) |
 

@@ -74,20 +74,26 @@ enum Command {
         #[arg(long)]
         exe: Option<PathBuf>,
     },
-    /// Show the DXVK a program uses and whether it suits the graphics card; switch DXVK versions
-    Dxvk {
+    /// Graphics layers (DXVK for Direct3D 8-11, vkd3d-proton for Direct3D 12): what a program uses, whether it
+    /// suits the graphics card; switch versions or turn a layer off ("wine": Wine's own Direct3D)
+    #[command(name = "graphics", visible_alias = "gfx", alias = "dxvk")]
+    Graphics {
         /// .exe path or PID
         target: Option<String>,
         /// Prefix (default: found like `scan`)
         #[arg(long)]
         prefix: Option<PathBuf>,
-        /// Install this DXVK version (e.g. 2.3, 1.10.3); the old DLLs are backed up (undo: drip restore)
-        #[arg(long)]
-        install: Option<String>,
+        /// Switch DXVK to this version (e.g. 2.3, 1.10.3) or "wine" to turn it off; old DLLs are backed up
+        /// (undo: drip restore)
+        #[arg(long, alias = "install", value_name = "VERSION")]
+        dxvk: Option<String>,
+        /// Switch vkd3d-proton to this version (e.g. 2.8) or "wine" to turn it off
+        #[arg(long, value_name = "VERSION")]
+        vkd3d: Option<String>,
         /// Wine binary for the registry changes (plain Wine prefixes)
         #[arg(long)]
         wine: Option<PathBuf>,
-        /// List known DXVK versions
+        /// List known versions
         #[arg(long)]
         list: bool,
         /// Do not ask for confirmation
@@ -164,16 +170,20 @@ fn main() -> anyhow::Result<()> {
                 std::process::exit(1);
             }
         }
-        Command::Dxvk { target, prefix, install, wine, list, yes, no_backup } => {
+        Command::Graphics { target, prefix, dxvk, vkd3d, wine, list, yes, no_backup } => {
             if list {
-                for v in drip::dxvk::KNOWN_VERSIONS.iter().rev() {
-                    let note = if *v == drip::dxvk::LEGACY_VERSION { "  (last one for graphics cards without Vulkan 1.3)" } else { "" };
-                    println!("{v}{note}");
+                for layer in drip::gfx::Layer::ALL {
+                    println!("{} ({}):", layer.name(), layer.api());
+                    for v in layer.known_versions().iter().rev() {
+                        let note = if *v == layer.legacy_version() { "  (last one for graphics cards without Vulkan 1.3)" } else { "" };
+                        println!("  {v}{note}");
+                    }
+                    println!("  {}  ({})", drip::gfx::WINE_OWN, layer.wine_own_name());
                 }
                 return Ok(());
             }
-            let target = anyhow::Context::context(target, "give the program: drip dxvk <program.exe | PID>")?;
-            if !cmd_dxvk(&target, prefix, install, wine, yes, no_backup)? {
+            let target = anyhow::Context::context(target, "give the program: drip graphics <program.exe | PID>")?;
+            if !cmd_graphics(&target, prefix, dxvk, vkd3d, wine, yes, no_backup)? {
                 std::process::exit(1);
             }
         }
@@ -264,7 +274,7 @@ fn cmd_restore(name: Option<String>, prefix: Option<PathBuf>, list: bool, yes: b
     if saved.is_empty() {
         println!("Installed files are not deleted, so DRIP may still see the component as installed.");
     } else {
-        println!("These files go back to their saved state too (DXVK):");
+        println!("These files go back to their saved state too (DXVK / vkd3d-proton):");
         for f in saved.iter().take(20) {
             println!("  {}", f.display());
         }
@@ -282,15 +292,16 @@ fn cmd_restore(name: Option<String>, prefix: Option<PathBuf>, list: bool, yes: b
     Ok(())
 }
 
-fn cmd_dxvk(
+fn cmd_graphics(
     target: &str,
     prefix_arg: Option<PathBuf>,
-    install_version: Option<String>,
+    dxvk_version: Option<String>,
+    vkd3d_version: Option<String>,
     wine_arg: Option<PathBuf>,
     yes: bool,
     no_backup: bool,
 ) -> anyhow::Result<bool> {
-    use drip::dxvk;
+    use drip::gfx::{self, Assessment, Layer};
     use drip::install::{self, Step};
     use drip::prefix::Prefix;
     let (exe, prefix_path, proc_wine) = resolve_target(target, prefix_arg)?;
@@ -298,34 +309,51 @@ fn cmd_dxvk(
     let is_64 = drip::pe::read(&exe).map(|i| i.is_64).unwrap_or(true);
     println!("program : {} ({}-bit)", exe.display(), if is_64 { 64 } else { 32 });
     println!("prefix  : {}", prefix_path.display());
-    match dxvk::effective(&prefix, &exe, is_64) {
-        Some((v, p)) => println!("DXVK    : {} ({})", v.as_deref().unwrap_or("version unreadable"), p.display()),
-        None => println!("DXVK    : not installed (Wine's own Direct3D is used)"),
+    for g in gfx::gpus() {
+        println!("GPU     : {} — Vulkan {}.{}{}", g.name, g.api.0, g.api.1, if g.software() { " (software)" } else { "" });
     }
-    if dxvk::launcher_managed(&prefix_path) {
-        println!("          a launcher manages this prefix and copies its own DXVK on every start;");
+    if gfx::launcher_managed(&prefix_path) {
+        println!("          a launcher manages this prefix and copies its own DXVK/vkd3d-proton on every start;");
         println!("          a version picked here goes next to the program instead.");
     }
-    for g in dxvk::gpus() {
-        println!("GPU     : {} — Vulkan {}.{}{}", g.name, g.api.0, g.api.1, if g.software { " (software)" } else { "" });
-    }
-    match dxvk::assess(&prefix, &exe, is_64) {
-        Some(dxvk::Assessment::Incompatible { reason, suggest, .. }) => {
-            println!("\nINCOMPATIBLE: {reason}\nSuggested: DXVK {suggest}  (drip dxvk {target} --install {suggest})")
+    let mut steps = Vec::new();
+    for (layer, wanted) in [(Layer::Dxvk, &dxvk_version), (Layer::Vkd3d, &vkd3d_version)] {
+        println!("\n{} ({}):", layer.name(), layer.api());
+        match gfx::effective(layer, &prefix, &exe, is_64) {
+            Some((v, p)) => println!("  in use : {} ({})", v.as_deref().unwrap_or("version unknown"), p.display()),
+            None => println!("  in use : no — {}", layer.wine_own_name()),
         }
-        Some(dxvk::Assessment::NoVulkan { reason }) => {
-            println!("\nPROBLEM: Vulkan does not start ({reason}); install the Vulkan driver (32-bit too for 32-bit games).")
+        let flag = if layer == Layer::Dxvk { "--dxvk" } else { "--vkd3d" };
+        match gfx::assess(layer, &prefix, &exe, is_64, None) {
+            Some(Assessment::Incompatible { reason, suggest, .. }) => println!(
+                "  INCOMPATIBLE: {reason}\n  Suggested: {}  (drip graphics {target} {flag} {suggest})",
+                gfx::version_label(layer, &suggest)
+            ),
+            Some(Assessment::NoVulkan { reason }) => println!(
+                "  PROBLEM: Vulkan does not start ({reason}); install the Vulkan driver (32-bit too for 32-bit games)."
+            ),
+            None => println!("  no problem found"),
         }
-        None => println!("\nNo DXVK problem found."),
+        if let Some(v) = wanted {
+            let v = v.trim_start_matches('v').to_ascii_lowercase();
+            steps.push(Step { component: drip::rules::component(layer.id()), action: install::gfx_action(layer, &prefix, &exe, Some(&v)) });
+        }
     }
-    let Some(version) = install_version else { return Ok(true) };
-    let version = version.trim_start_matches('v').to_string();
+    let issues = gfx::hardware_issues(&exe);
+    if !issues.is_empty() {
+        println!();
+        for i in issues {
+            println!("PROBLEM: {i}");
+        }
+    }
+    if steps.is_empty() {
+        return Ok(true);
+    }
     let wine = wine_arg.or(proc_wine);
     let src = if wine.is_some() { "given / wine of the running process" } else { "" };
     let runner = install::choose_runner(&prefix_path, wine, src)?;
     println!("\ninstalls with: {}", runner.describe());
-    let step = Step { component: drip::rules::component("dxvk"), action: install::dxvk_action(&prefix, &exe, Some(&version)) };
-    apply_steps(&[step], &runner, &prefix_path, yes, no_backup)
+    apply_steps(&steps, &runner, &prefix_path, yes, no_backup)
 }
 
 fn cmd_config(key: Option<String>, value: Option<String>) -> anyhow::Result<()> {
@@ -590,6 +618,7 @@ fn step_label(s: &drip::install::Step) -> String {
     use drip::install::Action;
     match &s.action {
         Action::DisableEdgeUpdate => "EdgeUpdate services".to_string(),
+        Action::Gfx { layer, version, .. } => format!("{} → {}", layer.name(), drip::gfx::version_label(*layer, version)),
         _ => format!("{} ({})", s.component.name, s.component.id),
     }
 }

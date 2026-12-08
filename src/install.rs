@@ -102,8 +102,8 @@ pub enum Action {
     DllOverrides(Vec<(String, Option<String>)>),
     /// HKCU\Software\Wine\AppDefaults\<exe> Version (yalnızca bu program)
     AppWinver { exe_name: String, from: Option<String>, to: String },
-    /// DXVK sürümünü değiştir
-    Dxvk { version: String, current: Option<String>, placement: crate::dxvk::Placement, exe_is_64: bool },
+    /// Grafik katmanının (DXVK / vkd3d-proton) sürümünü değiştir; `version` gfx::WINE_OWN ise katmanı kapat
+    Gfx { layer: crate::gfx::Layer, version: String, current: Option<String>, placement: crate::gfx::Placement, exe_is_64: bool },
     /// EdgeUpdate servislerini devre dışı bırak (winetricks takılmasın diye)
     DisableEdgeUpdate,
     /// Kurulamıyor; nedeni
@@ -150,15 +150,23 @@ impl Step {
                 "Windows version for {exe_name} only: {} → {to} (other programs in the prefix are not affected)",
                 from.as_deref().unwrap_or("default")
             ),
-            Action::Dxvk { version, current, placement, .. } => {
+            Action::Gfx { layer, version, current, placement, .. } => {
                 let from = current.as_deref().map(|c| format!("{c} → ")).unwrap_or_default();
+                let name = layer.name();
+                if version == crate::gfx::WINE_OWN {
+                    return format!(
+                        "turn {name} off ({from}{}): remove its DLL overrides so Wine uses its own Direct3D \
+                         (slower, but needs no Vulkan 1.3); the {name} files stay and are backed up",
+                        layer.wine_own_name()
+                    );
+                }
                 match placement {
-                    crate::dxvk::Placement::Prefix => {
-                        format!("DXVK {from}{version} into the prefix (system32/syswow64 + DLL overrides); old DLLs are backed up")
+                    crate::gfx::Placement::Prefix => {
+                        format!("{name} {from}{version} into the prefix (system32/syswow64 + DLL overrides); old DLLs are backed up")
                     }
-                    crate::dxvk::Placement::GameDir(d) => format!(
-                        "DXVK {from}{version} next to the program ({}); the launcher replaces the prefix's copy on every start. \
-                         Old DLLs are backed up. DXVK must be enabled in the launcher.",
+                    crate::gfx::Placement::GameDir(d) => format!(
+                        "{name} {from}{version} next to the program ({}); the launcher replaces the prefix's copy on every start. \
+                         Old DLLs are backed up. {name} must be enabled in the launcher.",
                         d.display()
                     ),
                 }
@@ -379,9 +387,9 @@ pub fn plan_for(
                         }
                     }
                 },
-                (Installer::Custom, "dxvk") => match exe {
-                    None => need_exe("choosing a DXVK version"),
-                    Some(exe) => dxvk_action(prefix, exe, None),
+                (Installer::Custom, id @ ("dxvk" | "vkd3d-proton")) => match exe {
+                    None => need_exe("choosing a graphics layer version"),
+                    Some(exe) => gfx_action(crate::gfx::Layer::from_id(id).expect("gfx layer"), prefix, exe, None),
                 },
                 (Installer::Custom, id) => Action::Unavailable(format!("no recipe for '{id}'")),
             };
@@ -410,38 +418,45 @@ pub fn plan_for(
     steps
 }
 
-/// DXVK adımı. `version` None: değerlendirmenin önerdiği sürüm.
-pub fn dxvk_action(prefix: &Prefix, exe: &Path, version: Option<&str>) -> Action {
+/// Grafik katmanı adımı. `version` None: değerlendirmenin önerdiği sürüm; gfx::WINE_OWN: katmanı kapat.
+pub fn gfx_action(layer: crate::gfx::Layer, prefix: &Prefix, exe: &Path, version: Option<&str>) -> Action {
+    use crate::gfx::{Assessment, Placement, WINE_OWN};
     let is_64 = crate::pe::read(exe).map(|i| i.is_64).unwrap_or(true);
-    let current = crate::dxvk::effective(prefix, exe, is_64).and_then(|(v, _)| v);
+    let current = crate::gfx::effective(layer, prefix, exe, is_64).and_then(|(v, _)| v);
     let version = match version {
         Some(v) => v.to_string(),
-        None => match crate::dxvk::assess(prefix, exe, is_64) {
-            Some(crate::dxvk::Assessment::Incompatible { suggest, .. }) => suggest.to_string(),
-            Some(crate::dxvk::Assessment::NoVulkan { .. }) => {
+        None => match crate::gfx::assess(layer, prefix, exe, is_64, None) {
+            Some(Assessment::Incompatible { suggest, .. }) => suggest,
+            Some(Assessment::NoVulkan { .. }) => {
                 return Action::Unavailable("Vulkan does not start at all; install the graphics driver first".into());
             }
             None => {
-                return Action::Unavailable(
-                    "no DXVK problem found; to switch anyway pick a version: drip dxvk install <version>".into(),
-                );
+                return Action::Unavailable(format!(
+                    "no {} problem found; to switch anyway pick a version: drip graphics <exe> --{} <version>",
+                    layer.name(),
+                    if layer == crate::gfx::Layer::Dxvk { "dxvk" } else { "vkd3d" }
+                ));
             }
         },
     };
-    match crate::dxvk::placement(&prefix.root, Some(exe)) {
-        Some(placement) => Action::Dxvk { version, current, placement, exe_is_64: is_64 },
-        None => Action::Unavailable("could not tell where to put DXVK".into()),
+    let Some(placement) = crate::gfx::placement(&prefix.root, Some(exe)) else {
+        return Action::Unavailable(format!("could not tell where to put {}", layer.name()));
+    };
+    if version == WINE_OWN && placement != Placement::Prefix {
+        // Başlatıcı DLL'leri ve override'ı her açılışta kendisi verir; DRIP bunu kapatamaz.
+        return Action::Unavailable(format!(
+            "the launcher sets up {} on every start; turn it off there instead: Steam/Proton launch options \
+             PROTON_USE_WINED3D=1 %command% (turns off DXVK and vkd3d-proton), Lutris/Bottles/Heroic: the DXVK/VKD3D switch",
+            layer.name()
+        ));
     }
+    Action::Gfx { layer, version, current, placement, exe_is_64: is_64 }
 }
 
 /// Adımın değiştireceği (prefix registry'si dışındaki) dosyalar: kurulumdan önce yedeklenir.
 pub fn files_touched(step: &Step, prefix: &Prefix) -> Vec<PathBuf> {
     match &step.action {
-        Action::Dxvk { placement, exe_is_64, .. } => {
-            let names: Vec<String> = crate::dxvk::DXVK_DLLS.iter().map(|d| format!("{d}.dll")).collect();
-            let refs: Vec<&str> = names.iter().map(String::as_str).collect();
-            crate::dxvk::targets(prefix, placement, *exe_is_64, &refs)
-        }
+        Action::Gfx { layer, placement, .. } => crate::gfx::targets(*layer, prefix, placement),
         _ => Vec::new(),
     }
 }
@@ -458,7 +473,7 @@ pub fn verify_step(step: &Step, prefix: &Prefix) -> Option<bool> {
             }))
         }
         Action::AppWinver { exe_name, to, .. } => Some(prefix.app_winver(exe_name).as_deref() == Some(to.as_str())),
-        Action::Dxvk { version, placement, exe_is_64, .. } => Some(crate::dxvk::verify(prefix, placement, *exe_is_64, version)),
+        Action::Gfx { layer, version, placement, exe_is_64, .. } => Some(crate::gfx::verify(*layer, prefix, placement, *exe_is_64, version)),
         Action::WineGecko { .. } => {
             let wi = crate::wineinst::WineInstall::for_prefix(&prefix.root, None);
             prefix.gecko_missing(&crate::wineinst::shared_gecko_dirs(wi.as_ref())).map(|m| m.is_empty())
@@ -492,7 +507,7 @@ pub fn verify(component: &Component, prefix: &Prefix) -> Option<bool> {
         }),
         "wine-mono" => Some(prefix.mono_installed()),
         // Ayar onarımları / DXVK: "kurulu" kavramı yok, adım bazında doğrulanır (verify_step)
-        "dll-overrides" | "winver" | "dxvk" => None,
+        "dll-overrides" | "winver" | "dxvk" | "vkd3d-proton" => None,
         _ => None,
     };
     // Dosyadan kontrol edilebiliyorsa yalnızca ona güven (winetricks "kurdum" deyip
@@ -767,41 +782,49 @@ fn install_webview2(runner: &Runner, prefix: &Prefix, channel: &WebView2Channel)
     Ok(())
 }
 
-fn install_dxvk(runner: &Runner, prefix: &Prefix, version: &str, placement: &crate::dxvk::Placement, exe_is_64: bool) -> Result<()> {
-    use crate::dxvk::{DXVK_DLLS, Placement};
-    let pkg = crate::dxvk::fetch(version)?;
-    let names = crate::dxvk::install_files(&pkg, prefix, placement, exe_is_64)?;
-    // Yeni pakette olmayan DXVK DLL'leri (ör. 2.4+'dan 1.10.3'e inerken d3d8) eski sürümde kalmasın.
-    let stale: Vec<&str> = DXVK_DLLS.iter().copied().filter(|d| !names.contains(&format!("{d}.dll"))).collect();
-    match placement {
-        Placement::GameDir(dir) => {
-            for d in &stale {
-                if let Some(p) = crate::prefix::find_case_insensitive(dir, &format!("{d}.dll"))
-                    && crate::dxvk::dll_version(&p).is_some()
-                {
-                    fs::remove_file(&p).with_context(|| format!("could not remove the old {}", p.display()))?;
-                }
-            }
-            Ok(())
+fn install_gfx(
+    runner: &Runner,
+    prefix: &Prefix,
+    layer: crate::gfx::Layer,
+    version: &str,
+    placement: &crate::gfx::Placement,
+    exe_is_64: bool,
+) -> Result<()> {
+    use crate::gfx::{Placement, WINE_OWN};
+    let delete_override = |d: &str| {
+        for name in [d.to_string(), format!("*{d}")] {
+            let _ = reg(runner, prefix, &["delete", r"HKCU\Software\Wine\DllOverrides", "/v", &name, "/f"]);
         }
-        Placement::Prefix => {
-            for n in &names {
-                let stem = n.trim_end_matches(".dll");
-                reg(runner, prefix, &["add", r"HKCU\Software\Wine\DllOverrides", "/v", stem, "/t", "REG_SZ", "/d", "native", "/f"])?;
+    };
+    if version == WINE_OWN {
+        // Override yoksa Wine system32'deki yabancı DLL'i değil kendi builtin'ini yükler (doğrulandı).
+        let ov = prefix.dll_overrides();
+        for d in layer.dlls() {
+            if ov.contains_key(*d) {
+                delete_override(d);
             }
-            // Eski DXVK'nin bu sürümde olmayan DLL'leri: override kalkınca wine kendi kopyasını kullanır
-            let ov = prefix.dll_overrides();
-            for d in &stale {
-                if ov.contains_key(*d) {
-                    for name in [d.to_string(), format!("*{d}")] {
-                        let _ = reg(runner, prefix, &["delete", r"HKCU\Software\Wine\DllOverrides", "/v", &name, "/f"]);
-                    }
-                }
-            }
-            wait_wineserver(runner, prefix, SETTLE_TIMEOUT);
-            Ok(())
         }
+        wait_wineserver(runner, prefix, SETTLE_TIMEOUT);
+        return Ok(());
     }
+    let pkg = crate::gfx::fetch(layer, version)?;
+    let names = crate::gfx::install_files(layer, &pkg, prefix, placement, exe_is_64, version)?;
+    if *placement == Placement::Prefix {
+        for n in &names {
+            let stem = n.trim_end_matches(".dll");
+            reg(runner, prefix, &["add", r"HKCU\Software\Wine\DllOverrides", "/v", stem, "/t", "REG_SZ", "/d", "native", "/f"])?;
+        }
+        // Eski sürümün bu pakette olmayan DLL'leri (ör. DXVK 2.4+'dan 1.10.3'e inerken d3d8): override kalkınca
+        // wine kendi kopyasını kullanır.
+        let ov = prefix.dll_overrides();
+        for d in layer.dlls() {
+            if !names.contains(&format!("{d}.dll")) && ov.contains_key(*d) {
+                delete_override(d);
+            }
+        }
+        wait_wineserver(runner, prefix, SETTLE_TIMEOUT);
+    }
+    Ok(())
 }
 
 pub fn execute(step: &Step, runner: &Runner, prefix: &Prefix) -> Result<()> {
@@ -860,7 +883,7 @@ pub fn execute(step: &Step, runner: &Runner, prefix: &Prefix) -> Result<()> {
             wait_wineserver(runner, prefix, SETTLE_TIMEOUT);
             Ok(())
         }
-        Action::Dxvk { version, placement, exe_is_64, .. } => install_dxvk(runner, prefix, version, placement, *exe_is_64),
+        Action::Gfx { layer, version, placement, exe_is_64, .. } => install_gfx(runner, prefix, *layer, version, placement, *exe_is_64),
         Action::DisableEdgeUpdate => disable_edgeupdate(runner, prefix),
         Action::WineMono { file } => {
             let version = file

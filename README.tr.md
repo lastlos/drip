@@ -25,8 +25,8 @@ DRIP eksik olanı bulur. Programı çalıştırmadan dosyalarını okur ya da ç
   - XNA
   - Unity eklentileri
   - oyunla gelen kurulum dosyaları
-- **Ayar sorunları da taranır.** Wine Gecko (web sayfası/HTML yardım gösteren programlar), bozuk DLL override'ları (kurulu ama Wine'ın yok saydığı runtime ya da kapatılmış DLL), programın istediğinden eski Windows sürümü ve ekran kartının çalıştıramadığı DXVK sürümü. DRIP'in düzeltemeyeceği sorunlar (32-bit prefix'te 64-bit program, Vulkan sürücüsü eksik) da ne yapılacağıyla listede gösterilir.
-- **DXVK sürümü.** Bir DXVK güncellemesi oyunu ekran kartında bozduysa `drip dxvk` (ya da uygulama) eski bir DXVK'ye geçer. Düz Wine'da `system32`'ye, DXVK'yi her açılışta yenileyen başlatıcılarda (Steam, Lutris …) oyunun yanına kurulur; eski dosyalar yedeklenir.
+- **Ayar sorunları da taranır.** Wine Gecko (web sayfası/HTML yardım gösteren programlar), bozuk DLL override'ları (kurulu ama Wine'ın yok saydığı runtime ya da kapatılmış DLL), programın istediğinden eski Windows sürümü ve ekran kartının çalıştıramadığı DXVK / vkd3d-proton sürümü. DRIP'in düzeltemeyeceği sorunlar (32-bit prefix'te 64-bit program, Vulkan sürücüsü eksik, kartın sağlayamadığı Direct3D özellik seviyesi, oyunun güçlü kart yerine dahili/yazılım GPU'da açılması, işlemcide olmayan AVX/AVX2 komutu yüzünden çökme) da ne yapılacağıyla listede gösterilir.
+- **Grafik katmanları.** DXVK (Direct3D 8–11) ve vkd3d-proton (Direct3D 12) Direct3D'yi Vulkan'a çevirir. Bir güncelleme oyunu ekran kartında bozduysa `drip graphics` (ya da uygulama) eski bir sürüme geçer ya da katmanı kapatıp Wine'ın kendi Direct3D'sini kullandırır (daha yavaş ama Vulkan 1.3 gerekmez). Düz Wine'da `system32`'ye, bu dosyaları her açılışta yenileyen başlatıcılarda (Steam, Lutris …) oyunun yanına kurulur; eski dosyalar yedeklenir. Örnek: `drip graphics oyun.exe --dxvk 1.10.3`, `--vkd3d 2.8`, `--dxvk wine`.
 - **Log analizi.** DRIP, Wine/Proton logundaki şu izleri bileşenlere çevirir:
   - `not found` DLL'ler
   - uygulanmamış fonksiyonlar
