@@ -291,6 +291,23 @@ fn card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
         .inner
 }
 
+/// Tıklanabilir kart: üzerine gelince koyulaşır.
+fn click_card(ui: &mut egui::Ui, id: impl std::hash::Hash + std::fmt::Debug, add: impl FnOnce(&mut egui::Ui)) -> egui::Response {
+    let id = egui::Id::unique(id);
+    let hot = ui.ctx().data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
+    let fill = if hot { pal().hover.gamma_multiply(1.8) } else { pal().hover };
+    let inner = egui::Frame::new().fill(fill).inner_margin(Margin::symmetric(18, 12)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        add(ui)
+    });
+    let r = ui.interact(inner.response.rect, id, egui::Sense::click());
+    ui.ctx().data_mut(|d| d.insert_temp(id, r.hovered()));
+    if r.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    r
+}
+
 /// Durum etiketi: kutusuz, kalın renkli yazı.
 fn pill(ui: &mut egui::Ui, text: &str, color: Color32) {
     ui.label(job(&tl(text), 13.0, color, bold()));
@@ -416,6 +433,16 @@ enum Page {
     LastRun,
     Backups,
     Settings,
+    Health,
+}
+
+/// Prefix sağlığı sonucu (check::check) ve seçili onarımlar
+struct HealthView {
+    report: drip::check::HealthReport,
+    selected: Vec<(&'static str, bool)>,
+    wine: Option<PathBuf>,
+    /// "Copy report" metni (wine --version çağırdığı için iş parçacığında hazırlanır)
+    report_md: String,
 }
 
 struct ScanView {
@@ -425,6 +452,7 @@ struct ScanView {
     selected: Vec<(&'static str, bool)>,
     /// Grafik katmanları (DXVK, vkd3d-proton): yalnızca programla ilgili olanlar
     gfx: Vec<GfxRow>,
+    report_md: String,
 }
 
 struct GfxRow {
@@ -447,14 +475,17 @@ struct PlanText {
 enum Msg {
     Scanned { key: String, result: Result<Box<ScanView>, String> },
     Plan(Result<PlanText, String>),
+    Health(Result<Box<HealthView>, String>),
+    Copy(String),
     Log(String),
     JobDone { ok: bool },
 }
 
 #[derive(Clone)]
 enum Confirm {
-    Install { args: Vec<String>, plan: Option<Result<PlanText, String>>, busy: Vec<String> },
-    Restore { name: String, prefix: PathBuf },
+    /// full: kurulumdan önce tam prefix yedeği (`--full-backup`)
+    Install { args: Vec<String>, plan: Option<Result<PlanText, String>>, busy: Vec<String>, full: bool },
+    Restore { name: String, prefix: PathBuf, full: bool },
     FixLast,
 }
 
@@ -504,6 +535,16 @@ struct App {
     settings_saved: Config,
     settings_msg: Option<Result<String, String>>,
     last_run: Option<(HashMap<String, String>, String)>,
+
+    health_input: String,
+    health_checking: bool,
+    health: Option<Box<HealthView>>,
+    health_error: Option<String>,
+    /// iş bitince prefix yeniden denetlensin
+    health_after_job: bool,
+    known_prefixes: Vec<PathBuf>,
+    /// "Copied" geri bildirimi
+    copied_at: Option<Instant>,
 
     screenshot: Option<PathBuf>,
     frames: u32,
@@ -556,6 +597,13 @@ impl App {
             settings_saved: Config { dark_theme: dark, ..settings },
             settings_msg: None,
             last_run: None,
+            health_input: String::new(),
+            health_checking: false,
+            health: None,
+            health_error: None,
+            health_after_job: false,
+            known_prefixes: Vec::new(),
+            copied_at: None,
             screenshot: std::env::var_os("DEPFINDER_GUI_SCREENSHOT").map(PathBuf::from),
             frames: 0,
             auto_click: std::env::var("DEPFINDER_GUI_AUTO").ok(),
@@ -567,11 +615,17 @@ impl App {
             Ok("last") => Page::LastRun,
             Ok("backups") => Page::Backups,
             Ok("settings") => Page::Settings,
+            Ok("health") => Page::Health,
             _ => Page::Running,
         };
+        app.reload_known_prefixes();
         if let Ok(p) = std::env::var("DEPFINDER_GUI_PREFIX") {
+            app.health_input = p.clone();
             app.prefix_input = p;
             app.show_advanced = true;
+            if app.page == Page::Health {
+                app.start_health_check();
+            }
         }
         if let Ok(t) = std::env::var("DEPFINDER_GUI_TARGET") {
             app.exe_input = t;
@@ -604,6 +658,81 @@ impl App {
         self.scanning = true;
         self.scan_error = None;
         self.spawn_scan("manual".into(), t, pfx);
+    }
+
+    /// Seçici için bilinen prefix'ler: çalışırken görülenler, çalışan süreçlerinki, ~/.wine
+    fn reload_known_prefixes(&mut self) {
+        let mut v: Vec<PathBuf> = Vec::new();
+        let mut add = |p: PathBuf| {
+            let c = backup::canonical_prefix(&p);
+            if c.join("system.reg").is_file() && !v.contains(&c) {
+                v.push(c);
+            }
+        };
+        for p in self.procs.iter().filter_map(|p| p.prefix.clone()) {
+            add(p);
+        }
+        for p in drip::seen::prefixes() {
+            add(p);
+        }
+        if let Some(h) = std::env::var_os("HOME") {
+            add(PathBuf::from(h).join(".wine"));
+        }
+        self.known_prefixes = v;
+    }
+
+    fn start_health_check(&mut self) {
+        let p = self.health_input.trim().to_string();
+        if p.is_empty() {
+            return;
+        }
+        self.health_checking = true;
+        self.health_error = None;
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let res = (|| -> Result<Box<HealthView>, String> {
+                let prefix = PathBuf::from(&p);
+                if !prefix.join("system.reg").is_file() {
+                    return Err(tf("{} is not a Wine prefix (no system.reg).", &[&p]));
+                }
+                // prefix'i hangi wine'ın çalıştırdığı biliniyorsa (DRIP görmüşse) o; yoksa choose_runner arar
+                let wine = drip::seen::wine_for_prefix(&prefix);
+                let src = if wine.is_some() { "the Wine this prefix last ran with" } else { "" };
+                let runner = install::choose_runner(&prefix, wine.clone(), src).ok();
+                let report = drip::check::check(&prefix, runner.as_ref()).map_err(|e| format!("{e:#}"))?;
+                let selected = report.components().iter().map(|(c, cert)| (c.id, *cert == Certainty::Certain)).collect();
+                let report_md = drip::bugreport::markdown(&drip::bugreport::Subject::Health(&report), &prefix, wine.as_deref());
+                Ok(Box::new(HealthView { report, selected, wine, report_md }))
+            })();
+            let _ = tx.send(Msg::Health(res));
+            ctx.request_repaint();
+        });
+    }
+
+    /// Son çalıştırmanın raporu: logu yeniden çözümler (iş parçacığında; wine --version da çağrılır)
+    fn copy_last_run_report(&self, log: PathBuf, prefix: PathBuf) {
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let text = match std::fs::File::open(&log).map(BufReader::new).map(drip::log::analyze) {
+                Ok(Ok(rep)) => drip::bugreport::markdown(&drip::bugreport::Subject::Log { report: &rep, log: Some(&log) }, &prefix, None),
+                Ok(Err(e)) => format!("could not read {}: {e:#}", log.display()),
+                Err(e) => format!("could not open {}: {e}", log.display()),
+            };
+            let _ = tx.send(Msg::Copy(text));
+            ctx.request_repaint();
+        });
+    }
+
+    fn copy_text(&mut self, text: String) {
+        self.ctx.copy_text(text);
+        self.copied_at = Some(Instant::now());
+    }
+
+    /// "Copy report" düğmesi; kopyalandıktan sonra 2 sn "Copied"
+    fn copy_label(&self) -> &'static str {
+        if self.copied_at.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) { "Copied" } else { "Copy report" }
     }
 
     fn run_cli(&mut self, title: &str, args: Vec<String>) {
@@ -721,6 +850,20 @@ impl App {
                         }
                     }
                 }
+                Msg::Health(res) => {
+                    self.health_checking = false;
+                    match res {
+                        Ok(v) => {
+                            self.health = Some(v);
+                            self.health_error = None;
+                        }
+                        Err(e) => {
+                            self.health = None;
+                            self.health_error = Some(e);
+                        }
+                    }
+                }
+                Msg::Copy(text) => self.copy_text(text),
                 Msg::Plan(p) => {
                     if let Some(Confirm::Install { plan, .. }) = &mut self.confirm {
                         *plan = Some(p);
@@ -739,6 +882,9 @@ impl App {
                         self.stage = Stage::Done;
                     }
                     self.reload_backups();
+                    if std::mem::take(&mut self.health_after_job) {
+                        self.start_health_check();
+                    }
                     if let Some((t, p)) = self.rescan_after_job.take() {
                         self.exe_input = t;
                         self.prefix_input = p.map(|p| p.display().to_string()).unwrap_or_default();
@@ -832,6 +978,7 @@ impl App {
             ui.spacing_mut().item_spacing.x = 24.0;
             let items = [
                 (Page::Scan, "Scan & fix", None),
+                (Page::Health, "Prefix health", None),
                 (Page::Running, "Running", Some((running, if issues { p.wine_text } else { p.muted }))),
                 (Page::Backups, "Backups", Some((self.backups.len(), p.muted))),
                 (Page::LastRun, "Last run", None),
@@ -1059,6 +1206,8 @@ impl App {
     /// 2. adım: sonuç — büyük sayı, seçilebilir bileşenler, ayrıntılar katlanmış.
     fn ui_scan_results(&mut self, ui: &mut egui::Ui) {
         let job_running = self.job_running;
+        let copy_label = self.copy_label();
+        let mut copy: Option<String> = None;
         let Some(v) = &mut self.view else { return };
         let comps = v.report.components();
         let required = comps.iter().filter(|(_, c)| *c == Certainty::Certain).count();
@@ -1090,6 +1239,9 @@ impl App {
                             }
                             if secondary(ui, true, "Scan another program").clicked() {
                                 again = true;
+                            }
+                            if secondary(ui, true, copy_label).on_hover_text(t("Copies a summary for a bug report (system, GPU, Wine, findings); home paths are hidden.")).clicked() {
+                                copy = Some(v.report_md.clone());
                             }
                         });
                     });
@@ -1284,6 +1436,10 @@ impl App {
             });
         });
 
+        if let Some(text) = copy {
+            self.ctx.copy_text(text);
+            self.copied_at = Some(Instant::now());
+        }
         if again {
             self.view = None;
             self.scan_error = None;
@@ -1315,7 +1471,7 @@ impl App {
             let busy = busy_in_prefix(&self.procs, &v.target.prefix);
             self.rescan_after_job = Some((self.exe_input.clone(), Some(v.target.prefix.clone())));
             self.install_names = vec![drip::gfx::version_label(layer, &ver)];
-            self.confirm = Some(Confirm::Install { args, plan: Some(Ok(plan)), busy });
+            self.confirm = Some(Confirm::Install { args, plan: Some(Ok(plan)), busy, full: false });
         }
         if install_clicked {
             let ids: Vec<&'static str> = v.selected.iter().filter(|(_, on)| *on).map(|(id, _)| *id).collect();
@@ -1340,7 +1496,7 @@ impl App {
             let prefix = v.target.prefix.clone();
             let wine = v.target.wine.clone();
             let exe = v.report.exe.clone();
-            self.confirm = Some(Confirm::Install { args, plan: None, busy });
+            self.confirm = Some(Confirm::Install { args, plan: None, busy, full: false });
             self.compute_plan(ids, prefix, wine, Some(exe));
         }
     }
@@ -1432,6 +1588,8 @@ impl App {
         };
         let can = !self.job_running && kv.get("log").is_some_and(|l| !l.is_empty());
         let mut fix = false;
+        let mut copy = false;
+        let copy_label = self.copy_label();
         card(ui, |ui| {
             egui::Grid::new("lastrun").num_columns(2).spacing([18.0, 6.0]).show(ui, |ui| {
                 for (k, label) in [("prefix", "Prefix"), ("log", "Log"), ("rapor", "Report")] {
@@ -1443,8 +1601,18 @@ impl App {
                 }
             });
             ui.add_space(6.0);
-            fix = primary(ui, can, format!("{}  Install what this run was missing", icon::DOWNLOAD_SIMPLE)).clicked();
+            ui.horizontal(|ui| {
+                fix = primary(ui, can, format!("{}  Install what this run was missing", icon::DOWNLOAD_SIMPLE)).clicked();
+                copy = secondary(ui, kv.get("log").is_some_and(|l| !l.is_empty()), copy_label)
+                    .on_hover_text(t("Copies a summary for a bug report (system, GPU, Wine, findings); home paths are hidden."))
+                    .clicked();
+            });
         });
+        if copy {
+            let log = PathBuf::from(kv.get("log").cloned().unwrap_or_default());
+            let prefix = PathBuf::from(kv.get("prefix").cloned().unwrap_or_default());
+            self.copy_last_run_report(log, prefix);
+        }
         if fix {
             self.confirm = Some(Confirm::FixLast);
         }
@@ -1471,7 +1639,7 @@ impl App {
             empty_state(ui, icon::ARCHIVE, "No backups yet", "One is created automatically before each installation.");
             return;
         }
-        let mut restore: Option<(String, PathBuf)> = None;
+        let mut restore: Option<(String, PathBuf, bool)> = None;
         let job_running = self.job_running;
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             for b in &self.backups {
@@ -1480,7 +1648,12 @@ impl App {
                         ui.label(glyph(icon::ARCHIVE, 22.0, pal().muted));
                         ui.vertical(|ui| {
                             ui.spacing_mut().item_spacing.y = 2.0;
-                            ui.label(RichText::new(glyphs(&b.reason)).family(bold()));
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(glyphs(&b.reason)).family(bold()));
+                                if b.is_full() {
+                                    pill(ui, "Whole prefix", pal().wine_text);
+                                }
+                            });
                             ui.label(
                                 RichText::new(format!("{}  ·  {}", backup::local_time(b.time), short_path(&b.prefix, 70)))
                                     .size(12.5)
@@ -1490,7 +1663,7 @@ impl App {
                         });
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if secondary(ui, !job_running, format!("{}  Restore", icon::ARROW_COUNTER_CLOCKWISE)).clicked() {
-                                restore = Some((b.name(), b.prefix.clone()));
+                                restore = Some((b.name(), b.prefix.clone(), b.is_full()));
                             }
                         });
                     });
@@ -1498,8 +1671,299 @@ impl App {
                 ui.add_space(2.0);
             }
         });
-        if let Some((name, prefix)) = restore {
-            self.confirm = Some(Confirm::Restore { name, prefix });
+        if let Some((name, prefix, full)) = restore {
+            self.confirm = Some(Confirm::Restore { name, prefix, full });
+        }
+    }
+
+    // ------------------------------------------------------------------ prefix sağlığı
+
+    fn ui_health(&mut self, ui: &mut egui::Ui) {
+        if self.health_checking {
+            let name = Path::new(self.health_input.trim()).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let top = (ui.available_height() * 0.24).max(20.0);
+            column(ui, 640.0, |ui| {
+                ui.add_space(top);
+                ui.add(egui::Spinner::new().size(40.0).color(pal().wine));
+                ui.add_space(14.0);
+                ui.label(RichText::new(tf("Checking {}", &[&name])).heading());
+                ui.label(RichText::new(t("Wine parts, DLL overrides, services and Linux libraries…")).color(pal().muted));
+            });
+        } else if self.health.is_some() {
+            self.ui_health_results(ui);
+        } else {
+            self.ui_health_pick(ui);
+        }
+    }
+
+    /// 1. adım: prefix seçimi — elle yol ya da bilinen prefix'lerden biri.
+    fn ui_health_pick(&mut self, ui: &mut egui::Ui) {
+        let top = (ui.available_height() * 0.12).max(20.0);
+        let mut pick: Option<PathBuf> = None;
+        egui::ScrollArea::vertical().id_salt("health-pick").auto_shrink([false, false]).show(ui, |ui| {
+            column(ui, 640.0, |ui| {
+                ui.add_space(top);
+                ui.label(RichText::new(t("Check a prefix")).heading());
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(t("DRIP looks over a whole Wine prefix, no program needed: missing Wine parts, broken DLL overrides, services that never stop and libraries missing from Linux."))
+                            .color(pal().muted),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(22.0);
+                let r = text_field(ui, &mut self.health_input, "Path to a Wine prefix (the folder with drive_c)", ui.available_width());
+                if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    pick = Some(PathBuf::from(self.health_input.trim()));
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if primary(ui, !self.health_input.trim().is_empty(), "Check").clicked() {
+                        pick = Some(PathBuf::from(self.health_input.trim()));
+                    }
+                    if secondary(ui, true, "Browse…").clicked()
+                        && let Some(p) = pick_file("Choose the Wine prefix", false)
+                    {
+                        self.health_input = p;
+                    }
+                });
+                if let Some(e) = &self.health_error {
+                    ui.add_space(18.0);
+                    banner(ui, pal().wine_text, icon::X_CIRCLE, "Check failed", &glyphs(e));
+                }
+                if !self.known_prefixes.is_empty() {
+                    ui.add_space(26.0);
+                    ui.label(RichText::new(t("Known prefixes")).size(17.0).family(bold()));
+                    muted(ui, "Prefixes DRIP has seen programs run in, and ~/.wine.");
+                    ui.add_space(6.0);
+                    for p in &self.known_prefixes {
+                        if click_card(ui, ("known-prefix", p), |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(glyph(icon::FOLDER, 18.0, pal().muted));
+                                ui.label(RichText::new(short_path(p, 80)).size(14.5));
+                            });
+                        })
+                        .clicked()
+                        {
+                            pick = Some(p.clone());
+                        }
+                        ui.add_space(2.0);
+                    }
+                }
+            });
+        });
+        if let Some(p) = pick {
+            self.health_input = p.display().to_string();
+            self.start_health_check();
+        }
+    }
+
+    /// 2. adım: sonuç — taramadaki gibi büyük sayı, seçilebilir onarımlar, sorun kartları, bilgi satırları.
+    fn ui_health_results(&mut self, ui: &mut egui::Ui) {
+        let job_running = self.job_running;
+        let copy_label = self.copy_label();
+        let last_line = self.job_log.iter().rev().find(|l| !is_wine_debug(l) && !l.trim().is_empty()).cloned();
+        let failed = !job_running && self.job_result == Some(false);
+        let Some(v) = &mut self.health else { return };
+        let comps = v.report.components();
+        let required = comps.iter().filter(|(_, c)| *c == Certainty::Certain).count();
+        let problems: Vec<(String, Certainty)> =
+            v.report.findings.iter().filter(|f| f.problem).map(|f| (f.reason.clone(), f.certainty)).collect();
+        let n_sel = v.selected.iter().filter(|(_, on)| *on).count();
+        let prefix = v.report.prefix.clone();
+        let (mut repair, mut full_backup, mut again, mut recheck, mut copy) = (false, false, false, false, None);
+        let p = pal();
+
+        egui::Panel::bottom("health_actions")
+            .frame(egui::Frame::new().fill(p.bg).inner_margin(Margin { left: 0, right: 0, top: 12, bottom: 12 }))
+            .show_separator_line(false)
+            .resizable(false)
+            .show(ui, |ui| {
+                column(ui, 820.0, |ui| {
+                    ui.horizontal(|ui| {
+                        if job_running {
+                            ui.add(egui::Spinner::new().color(p.wine));
+                            if let Some(l) = &last_line {
+                                ui.add(egui::Label::new(RichText::new(glyphs(l)).size(13.0).color(p.muted)).truncate());
+                            }
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if !comps.is_empty() {
+                                let label = if n_sel == 1 { t("Repair 1 item").to_string() } else { tf("Repair {} items", &[&n_sel]) };
+                                repair = primary(ui, n_sel > 0 && !job_running, label).clicked();
+                            }
+                            full_backup = secondary(ui, !job_running, "Back up whole prefix")
+                                .on_hover_text(t("Saves every file of the prefix (as a .tar.zst) so it can be put back exactly. Large; at most 2 are kept per prefix."))
+                                .clicked();
+                            if secondary(ui, true, copy_label).on_hover_text(t("Copies a summary for a bug report (system, GPU, Wine, findings); home paths are hidden.")).clicked() {
+                                copy = Some(v.report_md.clone());
+                            }
+                            again = secondary(ui, !job_running, "Check another prefix").clicked();
+                        });
+                    });
+                });
+            });
+
+        egui::ScrollArea::vertical().id_salt("health-results").auto_shrink([false, false]).show(ui, |ui| {
+            column(ui, 820.0, |ui| {
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    let all_clear = comps.is_empty() && problems.is_empty();
+                    let shown = comps.len() + problems.len();
+                    let serious = required > 0 || problems.iter().any(|(_, c)| *c == Certainty::Certain);
+                    let col = if all_clear { p.ok } else if serious { p.wine_text } else { p.ink };
+                    if all_clear {
+                        ui.label(glyph(icon::CHECK, 96.0, col));
+                    } else {
+                        ui.label(RichText::new(shown.to_string()).size(120.0).family(bold()).color(col));
+                    }
+                    ui.add_space(10.0);
+                    ui.vertical(|ui| {
+                        ui.add_space(26.0);
+                        let (head, body) = if all_clear {
+                            ("This prefix looks healthy", "Nothing to repair.")
+                        } else if serious {
+                            (
+                                if shown == 1 { "item needs attention" } else { "items need attention" },
+                                "Programs in this prefix may fail to start until these are dealt with.",
+                            )
+                        } else {
+                            (
+                                if shown == 1 { "item worth a look" } else { "items worth a look" },
+                                "Nothing here is known to stop programs from starting.",
+                            )
+                        };
+                        ui.label(RichText::new(t(head)).size(26.0).family(bold()));
+                        ui.add(egui::Label::new(RichText::new(t(body)).color(p.muted)).wrap());
+                    });
+                });
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(short_path(&prefix, 90)).family(bold()));
+                    if secondary(ui, !job_running, format!("{}  Check again", icon::ARROW_CLOCKWISE)).clicked() {
+                        recheck = true;
+                    }
+                });
+                for i in &v.report.info {
+                    ui.label(RichText::new(glyphs(i)).size(13.5).color(p.muted));
+                }
+                if v.report.launcher {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(t("Managed by a launcher (Steam/Proton, Lutris …): it sets DLL overrides and graphics layers when a game starts."))
+                                .size(13.5)
+                                .color(p.muted),
+                        )
+                        .wrap(),
+                    );
+                }
+                if failed {
+                    ui.add_space(10.0);
+                    banner(ui, p.wine_text, icon::X_CIRCLE, "The last job failed", "Nothing is lost: a backup was taken first. The terminal shows what went wrong.");
+                }
+                ui.add_space(16.0);
+                for (c, cert) in &comps {
+                    let sel = v.selected.iter_mut().find(|(id, _)| *id == c.id);
+                    card(ui, |ui| {
+                        ui.horizontal_top(|ui| {
+                            if let Some((_, on)) = sel {
+                                ui.checkbox(on, "");
+                            }
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 4.0;
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new(c.name).size(17.0).family(bold()));
+                                    match cert {
+                                        Certainty::Certain => pill(ui, "Required", p.wine_text),
+                                        Certainty::Likely => {
+                                            ui.label(RichText::new(t("Optional")).size(13.0).color(p.muted));
+                                        }
+                                    }
+                                });
+                                for f in v.report.findings.iter().filter(|f| f.component.is_some_and(|x| x.id == c.id)) {
+                                    ui.add(egui::Label::new(RichText::new(glyphs(&f.reason)).size(13.5).color(p.muted)).wrap());
+                                }
+                            });
+                        });
+                    });
+                    ui.add_space(6.0);
+                }
+                for (reason, cert) in &problems {
+                    card(ui, |ui| {
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 4.0;
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(t("Problem")).size(17.0).family(bold()));
+                                match cert {
+                                    Certainty::Certain => pill(ui, "Can't fix", p.wine_text),
+                                    Certainty::Likely => pill(ui, "Maybe", p.warn),
+                                }
+                            });
+                            ui.add(egui::Label::new(RichText::new(glyphs(reason)).size(13.5).color(p.muted)).wrap());
+                        });
+                    });
+                    ui.add_space(6.0);
+                }
+                ui.add_space(20.0);
+            });
+        });
+
+        if let Some(text) = copy {
+            self.copy_text(text);
+        }
+        if again {
+            self.health = None;
+            self.health_error = None;
+            self.reload_known_prefixes();
+            return;
+        }
+        if recheck {
+            self.start_health_check();
+            return;
+        }
+        let busy = busy_in_prefix(&self.procs, &prefix);
+        if full_backup {
+            if busy.is_empty() {
+                let args = vec![
+                    "backup".to_string(),
+                    "--prefix".into(),
+                    prefix.display().to_string(),
+                    "--full".into(),
+                    "--note".into(),
+                    "whole prefix (manual)".into(),
+                ];
+                self.run_cli("Backing up", args);
+            } else {
+                self.health_error = None;
+                self.job_log.push(format!("close the programs running in this prefix first: {}", busy.join(", ")));
+                self.job_result = Some(false);
+            }
+        }
+        // görsel test: DEPFINDER_GUI_AUTO=plan|install (install'u onay penceresi tüketir)
+        if matches!(self.auto_click.as_deref(), Some("plan" | "install")) && self.confirm.is_none() && !job_running && n_sel > 0 {
+            if self.auto_click.as_deref() == Some("plan") {
+                self.auto_click = None;
+            }
+            repair = true;
+        }
+        if repair && let Some(v) = &self.health {
+            let ids: Vec<&'static str> = v.selected.iter().filter(|(_, on)| *on).map(|(id, _)| *id).collect();
+            let mut args = vec!["fix".to_string()];
+            for id in &ids {
+                args.push("--component".into());
+                args.push((*id).into());
+            }
+            args.push("--prefix".into());
+            args.push(prefix.display().to_string());
+            if let Some(w) = &v.wine {
+                args.push("--wine".into());
+                args.push(w.display().to_string());
+            }
+            args.push("--yes".into());
+            self.install_names = comps.iter().filter(|(c, _)| ids.contains(&c.id)).map(|(c, _)| c.name.to_string()).collect();
+            let wine = v.wine.clone();
+            self.confirm = Some(Confirm::Install { args, plan: None, busy, full: false });
+            self.compute_plan(ids, prefix, wine, None);
         }
     }
 
@@ -1639,7 +2103,7 @@ impl App {
             .show(ctx, |ui| {
                 ui.set_width(600.0);
                 match &c {
-                    Confirm::Install { args, plan, busy } => {
+                    Confirm::Install { args, plan, busy, full } => {
                         ui.label(RichText::new(t("Install plan")).heading());
                         muted(ui, "Review what will be changed in this prefix.");
                         ui.add_space(8.0);
@@ -1678,8 +2142,23 @@ impl App {
                             );
                         }
                         ui.add_space(6.0);
-                        muted(ui, format!("{}  {}", icon::SHIELD_CHECK, t("The registry is backed up first; restore it any time from Backups.")));
+                        let shield = if *full {
+                            "The whole prefix is backed up first (every file); restore it any time from Backups."
+                        } else {
+                            "The registry is backed up first; restore it any time from Backups."
+                        };
+                        muted(ui, format!("{}  {}", icon::SHIELD_CHECK, t(shield)));
+                        let mut f = *full;
+                        if ui.checkbox(&mut f, t("Back up the whole prefix instead (slower, needs as much free space as the prefix)")).changed()
+                            && let Some(Confirm::Install { full, .. }) = &mut self.confirm
+                        {
+                            *full = f;
+                        }
                         ui.add_space(12.0);
+                        let mut args = args.clone();
+                        if *full {
+                            args.push("--full-backup".into());
+                        }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let ready = matches!(plan, Some(Ok(p)) if p.steps.iter().any(|x| !is_blocked(x)));
                             if ready && self.auto_click.as_deref() == Some("install") {
@@ -1694,14 +2173,19 @@ impl App {
                             }
                         });
                     }
-                    Confirm::Restore { name, prefix } => {
+                    Confirm::Restore { name, prefix, full } => {
                         ui.label(RichText::new(t("Restore backup")).heading());
                         ui.add_space(6.0);
                         muted(ui, tf("Backup  {}", &[&name]));
                         muted(ui, tf("Prefix  {}", &[&prefix.display()]));
                         ui.add_space(6.0);
-                        ui.label(t("system.reg, user.reg and userdef.reg go back to the saved state."));
-                        muted(ui, "Installed files are kept. Refused while a program runs in the prefix.");
+                        if *full {
+                            ui.add(egui::Label::new(t("The whole prefix goes back to the saved state. Everything written into it since then is undone, including game saves stored inside the prefix.")).wrap());
+                            muted(ui, "The current prefix is not deleted: it is moved next to it (.<name>.drip-old-<time>).");
+                        } else {
+                            ui.label(t("system.reg, user.reg and userdef.reg go back to the saved state."));
+                            muted(ui, "Installed files are kept. Refused while a program runs in the prefix.");
+                        }
                         ui.add_space(12.0);
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if primary(ui, true, format!("{}  Restore", icon::ARROW_COUNTER_CLOCKWISE)).clicked() {
@@ -1737,7 +2221,11 @@ impl App {
                 self.rescan_after_job = None;
             }
             if matches!(c, Confirm::Install { .. }) {
-                self.stage = Stage::Installing;
+                if self.page == Page::Health {
+                    self.health_after_job = true;
+                } else {
+                    self.stage = Stage::Installing;
+                }
             }
             self.confirm = None;
             self.run_cli(&title, args);
@@ -1752,6 +2240,7 @@ impl App {
         self.frames += 1;
         let plan_pending = matches!(&self.confirm, Some(Confirm::Install { plan: None, .. }));
         let pending = self.scanning
+            || self.health_checking
             || self.job_running
             || plan_pending
             || self.auto_click.is_some()
@@ -1804,6 +2293,7 @@ impl eframe::App for App {
                 Page::LastRun => self.ui_last_run(ui),
                 Page::Backups => self.ui_backups(ui),
                 Page::Settings => self.ui_settings(ui),
+                Page::Health => self.ui_health(ui),
             }
         });
         self.ui_confirm(&ctx);
@@ -1984,7 +2474,8 @@ fn scan_target(t: &str, prefix: Option<PathBuf>) -> Result<ScanView, String> {
             Some(GfxRow { layer, current, flagged, pick })
         })
         .collect();
-    Ok(ScanView { target, report, runner, selected, gfx })
+    let report_md = drip::bugreport::markdown(&drip::bugreport::Subject::Scan(&report), &target.prefix, target.wine.as_deref());
+    Ok(ScanView { target, report, runner, selected, gfx, report_md })
 }
 
 /// Kurulamayan plan adımı (Action::Unavailable metni)

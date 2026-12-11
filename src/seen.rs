@@ -116,6 +116,29 @@ fn record_in(path: &Path, procs: &[WineProcess]) -> std::io::Result<()> {
     save(path, &entries)
 }
 
+/// Bu prefix'te en son görülen programın wine'ı (bin/wine)
+pub fn wine_for_prefix(prefix: &Path) -> Option<PathBuf> {
+    let want = crate::backup::canonical_prefix(prefix);
+    load(&seen_path()?)
+        .into_iter()
+        .rev()
+        .filter(|(_, s)| crate::backup::canonical_prefix(&s.prefix) == want)
+        .find_map(|(_, s)| s.wine_bin_dir.map(|d| d.join("wine")).filter(|w| w.is_file()))
+}
+
+/// Görülmüş, hâlâ geçerli prefix'ler (en son görülen önce, tekrarsız)
+pub fn prefixes() -> Vec<PathBuf> {
+    let Some(path) = seen_path() else { return Vec::new() };
+    let mut out: Vec<PathBuf> = Vec::new();
+    for (_, s) in load(&path).into_iter().rev() {
+        let p = crate::backup::canonical_prefix(&s.prefix);
+        if !out.contains(&p) && Prefix::looks_valid(&p) {
+            out.push(p);
+        }
+    }
+    out
+}
+
 /// Exe daha önce çalışırken görüldüyse prefix'i (hâlâ geçerliyse).
 pub fn lookup(exe: &Path) -> Option<Seen> {
     lookup_in(&seen_path()?, exe)

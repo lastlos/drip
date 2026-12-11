@@ -1,8 +1,11 @@
 //! DRIP çekirdek kütüphanesi. CLI ve GUI bunun üzerine kurulur.
 
 pub mod backup;
+pub mod bugreport;
+pub mod check;
 pub mod config;
 pub mod gfx;
+pub mod host;
 pub mod cpu;
 pub mod install;
 pub mod launchers;

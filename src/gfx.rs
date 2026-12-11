@@ -416,6 +416,10 @@ pub struct Gpu {
     /// Vulkan API (major, minor)
     pub api: (u32, u32),
     pub kind: GpuKind,
+    /// PCI üretici kimliği: 0x10de NVIDIA, 0x1002 AMD, 0x8086 Intel
+    pub vendor_id: u32,
+    /// Sürücü: "NVIDIA 580.196.07", "Mesa 25.2.8 …"
+    pub driver: String,
 }
 
 impl Gpu {
@@ -426,24 +430,57 @@ impl Gpu {
 
 /// `vulkaninfo --summary`'den kartlar (yoksa boş).
 pub fn gpus() -> Vec<Gpu> {
-    let Ok(out) = Command::new("vulkaninfo").arg("--summary").output() else { return Vec::new() };
-    parse_vulkaninfo(&String::from_utf8_lossy(&out.stdout))
+    // Bir taramada birkaç kez gerekiyor; kart/sürücü süreç boyunca değişmez.
+    static CACHE: std::sync::OnceLock<Vec<Gpu>> = std::sync::OnceLock::new();
+    CACHE
+        .get_or_init(|| {
+            let Ok(out) = Command::new("vulkaninfo").arg("--summary").output() else { return Vec::new() };
+            parse_vulkaninfo(&String::from_utf8_lossy(&out.stdout))
+        })
+        .clone()
 }
 
 pub fn parse_vulkaninfo(text: &str) -> Vec<Gpu> {
+    // "GPU0:" ile başlayan bloklar; alan sırası: apiVersion, driverVersion, vendorID, deviceType, deviceName,
+    // driverName, driverInfo (sürücü alanları kart adından SONRA gelir)
+    #[derive(Default)]
+    struct Block {
+        name: Option<String>,
+        api: (u32, u32),
+        kind: Option<GpuKind>,
+        vendor: u32,
+        driver_name: String,
+        driver_info: String,
+    }
+    fn finish(b: Block, out: &mut Vec<Gpu>) {
+        let Some(name) = b.name else { return };
+        let kind = if name.to_ascii_lowercase().contains("llvmpipe") { GpuKind::Software } else { b.kind.unwrap_or(GpuKind::Other) };
+        let driver = match (b.driver_name.is_empty(), b.driver_info.is_empty()) {
+            (false, false) if b.driver_info.starts_with(&b.driver_name) => b.driver_info,
+            (false, false) => format!("{} {}", b.driver_name, b.driver_info),
+            (true, false) => b.driver_info,
+            _ => b.driver_name,
+        };
+        out.push(Gpu { name, api: b.api, kind, vendor_id: b.vendor, driver });
+    }
     let mut out = Vec::new();
-    let mut api = None;
-    let mut kind = GpuKind::Other;
+    let mut cur = Block::default();
     for l in text.lines() {
-        let Some((k, v)) = l.split_once('=') else { continue };
+        let t = l.trim();
+        if t.starts_with("GPU") && t.ends_with(':') && t[3..t.len() - 1].chars().all(|c| c.is_ascii_digit()) {
+            finish(std::mem::take(&mut cur), &mut out);
+            continue;
+        }
+        let Some((k, v)) = t.split_once('=') else { continue };
         let (k, v) = (k.trim(), v.trim());
         match k {
             "apiVersion" => {
                 let mut it = v.split('.').map(|x| x.trim().parse::<u32>().unwrap_or(0));
-                api = Some((it.next().unwrap_or(0), it.next().unwrap_or(0)));
+                cur.api = (it.next().unwrap_or(0), it.next().unwrap_or(0));
             }
+            "vendorID" => cur.vendor = u32::from_str_radix(v.trim_start_matches("0x"), 16).unwrap_or(0),
             "deviceType" => {
-                kind = if v.contains("CPU") {
+                cur.kind = Some(if v.contains("CPU") {
                     GpuKind::Software
                 } else if v.contains("DISCRETE") {
                     GpuKind::Discrete
@@ -451,17 +488,15 @@ pub fn parse_vulkaninfo(text: &str) -> Vec<Gpu> {
                     GpuKind::Integrated
                 } else {
                     GpuKind::Other
-                }
+                })
             }
-            "deviceName" => {
-                let name = v.to_string();
-                let k = if name.to_ascii_lowercase().contains("llvmpipe") { GpuKind::Software } else { kind };
-                out.push(Gpu { name, api: api.take().unwrap_or((0, 0)), kind: k });
-                kind = GpuKind::Other;
-            }
+            "deviceName" => cur.name = Some(v.to_string()),
+            "driverName" => cur.driver_name = v.to_string(),
+            "driverInfo" => cur.driver_info = v.to_string(),
             _ => {}
         }
     }
+    finish(cur, &mut out);
     out
 }
 
@@ -563,7 +598,7 @@ pub fn assess(layer: Layer, prefix: &Prefix, exe: &Path, is_64: bool, run_log: O
 }
 
 /// Kartın kendisinden kaynaklanan, sürüm değiştirerek çözülmeyen sorunlar (DXVK loglarından).
-pub fn hardware_issues(exe: &Path) -> Vec<String> {
+pub fn hardware_issues(exe: &Path, is_64: bool) -> Vec<String> {
     let mut out = Vec::new();
     let (Some(dir), Some(stem)) = (exe.parent(), exe.file_stem()) else { return out };
     let Some((log, _)) = analyze_logs(dir, &stem.to_string_lossy()) else { return out };
@@ -573,21 +608,90 @@ pub fn hardware_issues(exe: &Path) -> Vec<String> {
             "the game needs Direct3D feature level {pretty}, which this graphics card (or its driver) cannot provide"
         ));
     }
-    if let Some(dev) = &log.device {
-        let all = gpus();
-        let used = all.iter().find(|g| g.name == *dev);
-        let discrete = all.iter().find(|g| g.kind == GpuKind::Discrete && g.name != *dev);
-        if let (Some(u), Some(d)) = (used, discrete)
-            && matches!(u.kind, GpuKind::Integrated | GpuKind::Software)
-        {
-            out.push(format!(
-                "DXVK ran on {} instead of {}: the faster card was not offered to the game. On laptops start it with \
-                 DRI_PRIME=1 (AMD/Intel) or __NV_PRIME_RENDER_OFFLOAD=1 __VK_LAYER_NV_optimus=NVIDIA_only (NVIDIA)",
-                u.name, d.name
-            ));
-        }
+    // 32-bit oyun yazılım sürücüsüne düştüyse güçlü kart 32-bit programa hiç görünmüyor: 32-bit sürücü eksik
+    if let Some((used, wanted)) = wrong_gpu(exe)
+        && used.software()
+        && !is_64
+    {
+        out.push(format!(
+            "this 32-bit game ran on {} (software rendering) because {} has no 32-bit Vulkan driver: {}",
+            used.name,
+            wanted.name,
+            crate::host::install_hint(crate::host::Need::Vulkan32)
+        ));
     }
     out
+}
+
+/// DXVK logundaki kart dahili/yazılım ama sistemde ayrık kart var → (kullanılan, olması gereken)
+pub fn wrong_gpu(exe: &Path) -> Option<(Gpu, Gpu)> {
+    let (dir, stem) = (exe.parent()?, exe.file_stem()?);
+    let (log, _) = analyze_logs(dir, &stem.to_string_lossy())?;
+    let dev = log.device?;
+    let all = gpus();
+    let used = all.iter().find(|g| g.name == dev)?.clone();
+    let discrete = all.iter().find(|g| g.kind == GpuKind::Discrete && g.name != dev)?.clone();
+    matches!(used.kind, GpuKind::Integrated | GpuKind::Software).then_some((used, discrete))
+}
+
+/// dxvk.conf'un hangi sürümden beri `dxvk.deviceFilter`'ı tanıdığı (gerçek DLL'lerde: 2.3'te yok, 2.4'te var)
+pub const DEVICE_FILTER_SINCE: &str = "2.4";
+
+/// dxvk.conf onarımı: (yazılacak ayarlar, açıklama) ya da neden yapılamadığı.
+/// Yanlış kart → `dxvk.deviceFilter`; değilse (program "ekran kartı desteklenmiyor" dedi) → üretici kimliğini değiştir.
+pub fn conf_fix(prefix: &Prefix, exe: &Path, is_64: bool) -> std::result::Result<(Vec<(String, String)>, String), String> {
+    let Some((version, _)) = effective(Layer::Dxvk, prefix, exe, is_64) else {
+        return Err("DXVK is not in use for this program, so dxvk.conf has no effect".into());
+    };
+    if let Some((used, wanted)) = wrong_gpu(exe) {
+        if used.software() && !is_64 {
+            return Err(format!("{} has no 32-bit Vulkan driver; install it instead", wanted.name));
+        }
+        let new_enough = version.as_deref().is_some_and(|v| version_cmp(v, DEVICE_FILTER_SINCE).is_ge());
+        if !new_enough {
+            return Err(format!(
+                "DXVK {} cannot pick the card from dxvk.conf (needs {DEVICE_FILTER_SINCE}+); start the game with \
+                 DXVK_FILTER_DEVICE_NAME=\"{}\" or switch DXVK to a newer version",
+                version.as_deref().unwrap_or("(unknown version)"),
+                wanted.name
+            ));
+        }
+        return Ok((
+            vec![("dxvk.deviceFilter".into(), format!("\"{}\"", wanted.name))],
+            format!("make DXVK use {} instead of {}", wanted.name, used.name),
+        ));
+    }
+    // Üretici kimliği: NVIDIA kartı AMD, diğerlerini NVIDIA gibi göster (oyunların en sık kabul ettiği iki üretici)
+    let main = hardware_gpus().into_iter().find(|g| g.kind == GpuKind::Discrete).or_else(|| hardware_gpus().into_iter().next());
+    let (spoof, label) = if main.as_ref().is_some_and(|g| g.vendor_id == 0x10de) { ("1002", "AMD") } else { ("10de", "NVIDIA") };
+    Ok((
+        vec![("dxgi.customVendorId".into(), spoof.into()), ("d3d9.customVendorId".into(), spoof.into())],
+        format!("report the graphics card to the game as {label} (it refused this card)"),
+    ))
+}
+
+/// dxvk.conf'a ayarları yazar: aynı anahtar varsa değiştirir, yoksa ekler; diğer satırlara dokunmaz.
+pub fn write_conf(path: &Path, settings: &[(String, String)]) -> Result<()> {
+    let old = fs::read_to_string(path).unwrap_or_default();
+    let mut lines: Vec<String> = old.lines().map(str::to_string).collect();
+    for (k, v) in settings {
+        let line = format!("{k} = {v}");
+        match lines.iter_mut().find(|l| l.split('=').next().is_some_and(|x| x.trim() == k)) {
+            Some(l) => *l = line,
+            None => lines.push(line),
+        }
+    }
+    let tmp = path.with_file_name(".dxvk.conf.drip-tmp");
+    fs::write(&tmp, lines.join("\n") + "\n")?;
+    fs::rename(&tmp, path).with_context(|| format!("could not write {}", path.display()))?;
+    Ok(())
+}
+
+pub fn conf_has(path: &Path, settings: &[(String, String)]) -> bool {
+    let text = fs::read_to_string(path).unwrap_or_default();
+    settings.iter().all(|(k, v)| {
+        text.lines().any(|l| l.split_once('=').is_some_and(|(a, b)| a.trim() == k && b.trim() == v))
+    })
 }
 
 // ---------------------------------------------------------------- kurulum
@@ -780,11 +884,28 @@ mod tests {
     }
 
     #[test]
+    fn conf_merge() {
+        let d = std::env::temp_dir().join(format!("drip-conf-{}", std::process::id()));
+        fs::create_dir_all(&d).unwrap();
+        let p = d.join("dxvk.conf");
+        fs::write(&p, "# kullanıcının ayarı\ndxgi.maxFrameRate = 60\ndxvk.deviceFilter = \"Intel\"\n").unwrap();
+        let set = vec![("dxvk.deviceFilter".to_string(), "\"NVIDIA GeForce GTX 970\"".to_string())];
+        write_conf(&p, &set).unwrap();
+        let t = fs::read_to_string(&p).unwrap();
+        assert_eq!(t, "# kullanıcının ayarı\ndxgi.maxFrameRate = 60\ndxvk.deviceFilter = \"NVIDIA GeForce GTX 970\"\n");
+        assert!(conf_has(&p, &set));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
     fn vulkaninfo_summary() {
-        let text = "GPU0:\n\tapiVersion         = 1.4.312\n\tdeviceType         = PHYSICAL_DEVICE_TYPE_DISCRETE_GPU\n\tdeviceName         = NVIDIA GeForce GTX 970\nGPU1:\n\tapiVersion         = 1.3.2\n\tdeviceType         = PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU\n\tdeviceName         = Intel(R) UHD Graphics\nGPU2:\n\tapiVersion         = 1.2.318\n\tdeviceType         = PHYSICAL_DEVICE_TYPE_CPU\n\tdeviceName         = llvmpipe (LLVM 20.1.2, 256 bits)\n";
+        // gerçek `vulkaninfo --summary` alan sırası (sürücü alanları kart adından sonra)
+        let text = "Devices:\n========\nGPU0:\n\tapiVersion         = 1.4.312\n\tdriverVersion      = 580.196.7.0\n\tvendorID           = 0x10de\n\tdeviceType         = PHYSICAL_DEVICE_TYPE_DISCRETE_GPU\n\tdeviceName         = NVIDIA GeForce GTX 970\n\tdriverName         = NVIDIA\n\tdriverInfo         = 580.196.07\nGPU1:\n\tapiVersion         = 1.3.2\n\tvendorID           = 0x8086\n\tdeviceType         = PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU\n\tdeviceName         = Intel(R) UHD Graphics\nGPU2:\n\tapiVersion         = 1.2.318\n\tdeviceType         = PHYSICAL_DEVICE_TYPE_CPU\n\tdeviceName         = llvmpipe (LLVM 20.1.2, 256 bits)\n\tdriverName         = llvmpipe\n\tdriverInfo         = Mesa 25.2.8 (LLVM 20.1.2)\n";
         let g = parse_vulkaninfo(text);
         assert_eq!(g.len(), 3);
         assert_eq!(g[0].api, (1, 4));
+        assert_eq!((g[0].vendor_id, g[0].driver.as_str()), (0x10de, "NVIDIA 580.196.07"));
+        assert_eq!(g[2].driver, "llvmpipe Mesa 25.2.8 (LLVM 20.1.2)");
         assert_eq!((g[0].kind, g[1].kind, g[2].kind), (GpuKind::Discrete, GpuKind::Integrated, GpuKind::Software));
     }
 

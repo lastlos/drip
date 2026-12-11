@@ -30,6 +30,14 @@ const SEEN_EVERY: Duration = Duration::from_secs(10);
 pub struct RunOptions {
     /// Programın stderr'ini terminale de geçir
     pub echo: bool,
+    /// Programa yalnızca bu kadar işlemci göster (WINE_CPU_TOPOLOGY; yalnız Proton tabanlı Wine'lar tanır)
+    pub cpus: Option<u32>,
+}
+
+/// WINE_CPU_TOPOLOGY değeri: "<sayı>:<mantıksal işlemci listesi>" (Proton'un wine'ı, dlls/ntdll/unix/system.c)
+pub fn cpu_topology(n: u32) -> String {
+    let list: Vec<String> = (0..n).map(|i| i.to_string()).collect();
+    format!("{n}:{}", list.join(","))
 }
 
 pub enum NewFinding<'a> {
@@ -101,6 +109,9 @@ pub fn run(
     command.args(&cmd[1..]).stderr(Stdio::piped());
     if std::env::var_os("WINEDEBUG").is_none() {
         command.env("WINEDEBUG", DEFAULT_WINEDEBUG);
+    }
+    if let Some(n) = opts.cpus {
+        command.env("WINE_CPU_TOPOLOGY", cpu_topology(n));
     }
     let mut child = command
         .spawn()

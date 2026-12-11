@@ -25,19 +25,23 @@ DRIP eksik olanı bulur. Programı çalıştırmadan dosyalarını okur ya da ç
   - XNA
   - Unity eklentileri
   - oyunla gelen kurulum dosyaları
-- **Ayar sorunları da taranır.** Wine Gecko (web sayfası/HTML yardım gösteren programlar), bozuk DLL override'ları (kurulu ama Wine'ın yok saydığı runtime ya da kapatılmış DLL), programın istediğinden eski Windows sürümü ve ekran kartının çalıştıramadığı DXVK / vkd3d-proton sürümü. DRIP'in düzeltemeyeceği sorunlar (32-bit prefix'te 64-bit program, Vulkan sürücüsü eksik, kartın sağlayamadığı Direct3D özellik seviyesi, oyunun güçlü kart yerine dahili/yazılım GPU'da açılması, işlemcide olmayan AVX/AVX2 komutu yüzünden çökme) da ne yapılacağıyla listede gösterilir.
+- **Ayar sorunları da taranır.** Wine Gecko (web sayfası/HTML yardım gösteren programlar), bozuk DLL override'ları (kurulu ama Wine'ın yok saydığı runtime ya da kapatılmış DLL), programın istediğinden eski Windows sürümü ve ekran kartının çalıştıramadığı DXVK / vkd3d-proton sürümü. DRIP'in düzeltemeyeceği sorunlar (32-bit prefix'te 64-bit program, Vulkan sürücüsü eksik, kartın sağlayamadığı Direct3D özellik seviyesi, oyunun güçlü kart yerine dahili/yazılım GPU'da açılması, işlemcide olmayan AVX/AVX2 komutu yüzünden çökme, Wine altında hiç çalışmayan ya da yalnızca Proton'da çalışan anti-cheat, programın gereken DLL'i oyunun başka bir klasöründeyken yanlış çalışma dizininden başlatılması) da ne yapılacağıyla listede gösterilir.
 - **Grafik katmanları.** DXVK (Direct3D 8–11) ve vkd3d-proton (Direct3D 12) Direct3D'yi Vulkan'a çevirir. Bir güncelleme oyunu ekran kartında bozduysa `drip graphics` (ya da uygulama) eski bir sürüme geçer ya da katmanı kapatıp Wine'ın kendi Direct3D'sini kullandırır (daha yavaş ama Vulkan 1.3 gerekmez). Düz Wine'da `system32`'ye, bu dosyaları her açılışta yenileyen başlatıcılarda (Steam, Lutris …) oyunun yanına kurulur; eski dosyalar yedeklenir. Örnek: `drip graphics oyun.exe --dxvk 1.10.3`, `--vkd3d 2.8`, `--dxvk wine`.
 - **Log analizi.** DRIP, Wine/Proton logundaki şu izleri bileşenlere çevirir:
   - `not found` DLL'ler
   - uygulanmamış fonksiyonlar
   - hata pencerelerinin metni
+  - Wine'ın kendisinin bildirdiği Linux eksikleri: GStreamer eklentileri (video), `ntlm_auth`, GnuTLS, 32-bit Vulkan … dağıtımına göre kurulacak paket adıyla
+  - ekran kartını reddeden oyun: DRIP başka bir üretici bildiren ya da PRIME dizüstünde doğru kartı seçen bir `dxvk.conf` yazar
+- **Prefix sağlığı.** `drip check` (ya da uygulamada **Prefix health**) program seçmeden bütün bir prefix'i inceler: prefix'ten eski Wine, eksik Wine Mono/Gecko, bozuk override'lar, Wine'ın kapanmasını engelleyen EdgeUpdate servisi, bozuk WebView2, az disk alanı ve prefix'in ihtiyaç duyduğu Linux kütüphaneleri. Bir kurucu bir DLL'i daha eski sürümüyle değiştirirse DRIP yenisini geri koyar.
+- **Hata bildirimi.** `drip bugreport` (ya da uygulamada **Copy report**) sistemin, ekran kartı sürücüsünün, Wine'ın ve bulguların Markdown özetini çıkarır; ev dizini yolları gizlenir.
 - **Çalıştırma sarmalayıcısı.** `drip run -- %command%`, Steam, Lutris ya da Heroic'ten açılan oyunu izler ve oyun kapanınca neyin eksik olduğunu bildirir.
 - **Doğru Wine.** Kurulum her zaman prefix'i oluşturan Wine/Proton ile yapılır. DRIP bunu şuralardan okur:
   - Proton `config_info` (Steam ve umu)
   - Bottles
   - Heroic
   - Lutris
-- **Güvenli.** DRIP planı gösterir ve bir şeyi değiştirmeden önce onay ister. Her kurulumdan önce registry'yi yedekler; tek tıkla geri alabilirsin.
+- **Güvenli.** DRIP planı gösterir ve bir şeyi değiştirmeden önce onay ister. Her kurulumdan önce registry'yi yedekler; tek tıkla geri alabilirsin. Büyük değişikliklerden önce istersen bütün prefix'i yedekleyebilirsin.
 - **Çalışan uygulamalar.** Wine ile açılan her Windows programı otomatik taranır.
 - **WebView2.** DRIP, Wine sürümüne uyan WebView2 sürümünü seçer ve profili asla eski bir sürüme düşürmez. Sürüm düşerse WebView2 uygulamanın kayıtlı verisini siler.
 
@@ -112,8 +116,9 @@ WebView2 ve Wine Mono için winetricks gerekmez; DRIP bunları kendisi indirir v
 4. **Install**'a bas. DRIP planı gösterir, registry'yi yedekler, bileşenleri kurar ve sonucu doğrular.
 
 Diğer sayfalar:
+- **Prefix health:** bir prefix seç (ya da DRIP'in içinde program çalışırken gördüklerinden birini) ve bütün olarak denetle. Seçtiğin öğeleri onar, bütün prefix'i yedekle ya da hata bildirimi için rapor kopyala.
 - **Running:** şu anda çalışan Windows programları, her biri otomatik taranır.
-- **Backups:** registry yedekleri; buradan geri yüklenebilir.
+- **Backups:** registry ve tüm prefix yedekleri; buradan geri yüklenebilir.
 - **Last run:** son `drip run` raporu.
 - **Settings:** yedek klasörü, saklanacak yedek sayısı, indirme önbelleği, otomatik tarama, koyu tema.
 
@@ -128,12 +133,14 @@ Arayüz İngilizce, Türkçe ve Rusça. Sistem dilini izler; **Settings → Lang
 | `drip ps` | Çalışan Wine süreçlerini prefix'i, Wine/Proton kurulumu ve Steam AppID'siyle listeler |
 | `drip scan oyun.exe` / `drip scan <PID>` | Programı çalıştırmadan inceler |
 | `drip log steam-123.log` | Wine/Proton logunu eksik bileşen listesine çevirir (`-` stdin'den okur) |
-| `drip run -- <komut>` | Programı başlatır, hata çıktısını izler, rapor yazar |
+| `drip run -- <komut>` | Programı başlatır, hata çıktısını izler, rapor yazar (`--cpus 4` oyuna daha az çekirdek gösterir; yalnızca Proton) |
+| `drip check ~/pfx` | Bütün prefix'i programsız denetler (`--fix` düzeltebildiğini düzeltir) |
+| `drip bugreport oyun.exe` | Hata bildirimi için Markdown özet yazar (`--prefix ~/pfx` prefix için, `--last` son çalıştırma için) |
 | `drip fix oyun.exe` | Eksikleri gösterir, onay alır, registry'yi yedekler, kurar ve doğrular |
 | `drip fix --last` | Son `drip run`'da bulunan eksikleri kurar |
 | `drip fix -c webview2 --prefix ~/pfx` | Tek bir bileşeni kurar (`drip fix --list` hepsini listeler) |
 | `drip restore --prefix ~/pfx` | Registry'yi son `fix` öncesine döndürür (`--list` tüm yedekler) |
-| `drip backup --prefix ~/pfx` | Prefix'in registry'sini elle yedekler |
+| `drip backup --prefix ~/pfx` | Prefix'in registry'sini elle yedekler (`--full` prefix'in tüm dosyalarını yedekler) |
 | `drip config [ANAHTAR [DEĞER]]` | Ayarları gösterir ya da değiştirir (uygulamayla aynı dosya) |
 
 ### Başlatıcılarla kullanım
@@ -175,6 +182,7 @@ Prefix'i oluşturan Wine/Proton, şu sırayla seçilir:
 
 - Onay vermeden hiçbir şey değişmez (komut satırında `-y` soruyu atlar).
 - Kurulumdan önce DRIP `system.reg`, `user.reg` ve `userdef.reg` dosyalarını `~/.local/state/depfinder/yedekler/` altına kopyalar. `restore` registry'yi geri getirir ama kurulan dosyaları silmez.
+- `--full-backup` (`fix`, `check`, `graphics` için) ya da `drip backup --full` bunun yerine bütün prefix'i `.tar.zst` olarak saklar (prefix başına en çok 2). Geri yüklenince prefix birebir eski hâline döner; mevcut prefix silinmez, yanına `.<ad>.drip-old-<zaman>` olarak taşınır.
 - Prefix'te çalışan bir program varsa `fix` uyarır, `restore` hiç çalışmaz.
 
 ## Dosyalar

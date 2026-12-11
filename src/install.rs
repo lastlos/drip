@@ -104,6 +104,8 @@ pub enum Action {
     AppWinver { exe_name: String, from: Option<String>, to: String },
     /// Grafik katmanının (DXVK / vkd3d-proton) sürümünü değiştir; `version` gfx::WINE_OWN ise katmanı kapat
     Gfx { layer: crate::gfx::Layer, version: String, current: Option<String>, placement: crate::gfx::Placement, exe_is_64: bool },
+    /// Oyunun yanındaki dxvk.conf'a ayar yaz (DXVK onu programın çalışma dizininden okur)
+    DxvkConf { path: PathBuf, settings: Vec<(String, String)>, why: String },
     /// EdgeUpdate servislerini devre dışı bırak (winetricks takılmasın diye)
     DisableEdgeUpdate,
     /// Kurulamıyor; nedeni
@@ -170,6 +172,10 @@ impl Step {
                         d.display()
                     ),
                 }
+            }
+            Action::DxvkConf { path, settings, why } => {
+                let kv: Vec<String> = settings.iter().map(|(k, v)| format!("{k} = {v}")).collect();
+                format!("{why}: write {} to {} (DXVK reads it from the game's working directory)", kv.join(", "), path.display())
             }
             Action::Unavailable(why) => format!("CANNOT INSTALL: {why}"),
         }
@@ -312,6 +318,8 @@ pub fn override_fixes(prefix: &Prefix, runner: &Runner, exe: Option<&Path>) -> V
             }
         }
     }
+    // Yalnız-native override'ı kalmış ama gerçek DLL'i olmayanlar: Wine yükleyemez → builtin'e de izin ver
+    out.extend(prefix.native_only_without_native());
     out.into_iter().map(|d| (d, Some("native,builtin".to_string()))).collect()
 }
 
@@ -387,6 +395,27 @@ pub fn plan_for(
                         }
                     }
                 },
+                (Installer::Custom, "dxvk-conf") => match exe {
+                    None => need_exe("writing dxvk.conf"),
+                    Some(exe) => {
+                        let is_64 = crate::pe::read(exe).map(|i| i.is_64).unwrap_or(true);
+                        match crate::gfx::conf_fix(prefix, exe, is_64) {
+                            Ok((settings, why)) => Action::DxvkConf {
+                                path: exe.parent().map(|d| d.join("dxvk.conf")).unwrap_or_default(),
+                                settings,
+                                why,
+                            },
+                            Err(why) => Action::Unavailable(why),
+                        }
+                    }
+                },
+                (Installer::Custom, "edgeupdate-off") => {
+                    if prefix.edgeupdate_service_enabled() {
+                        Action::DisableEdgeUpdate
+                    } else {
+                        Action::Unavailable("the EdgeUpdate services are already off".into())
+                    }
+                }
                 (Installer::Custom, id @ ("dxvk" | "vkd3d-proton")) => match exe {
                     None => need_exe("choosing a graphics layer version"),
                     Some(exe) => gfx_action(crate::gfx::Layer::from_id(id).expect("gfx layer"), prefix, exe, None),
@@ -409,7 +438,8 @@ pub fn plan_for(
     }
     // Prefix'te EdgeUpdate servisi açıksa ve wine/winetricks çalıştıracaksak önce onu kapat.
     let runs_something = steps.iter().any(|s| !matches!(s.action, Action::Unavailable(_)));
-    if runs_something && prefix.edgeupdate_service_enabled() {
+    let already = steps.iter().any(|s| matches!(s.action, Action::DisableEdgeUpdate));
+    if runs_something && !already && prefix.edgeupdate_service_enabled() {
         steps.insert(
             0,
             Step { component: crate::rules::component("webview2"), action: Action::DisableEdgeUpdate },
@@ -457,8 +487,60 @@ pub fn gfx_action(layer: crate::gfx::Layer, prefix: &Prefix, exe: &Path, version
 pub fn files_touched(step: &Step, prefix: &Prefix) -> Vec<PathBuf> {
     match &step.action {
         Action::Gfx { layer, placement, .. } => crate::gfx::targets(*layer, prefix, placement),
+        // winetricks bileşenin DLL'lerini system32/syswow64'e yazar: mevcut gerçek (Wine'ın olmayan) kopyalar yedeklenir
+        Action::Winetricks(_) => native_copies(step.component, prefix).into_iter().map(|(p, _)| p).collect(),
+        Action::DxvkConf { path, .. } => vec![path.clone()],
         _ => Vec::new(),
     }
+}
+
+/// Bileşenin DLL'lerinin prefix'teki gerçek (Wine builtin olmayan) kopyaları ve sürümleri.
+fn native_copies(component: &Component, prefix: &Prefix) -> Vec<(PathBuf, [u16; 4])> {
+    let names = crate::rules::dlls_of(component.id);
+    let mut dirs = vec![prefix.windows().join("system32")];
+    if prefix.is_64bit() {
+        dirs.push(prefix.windows().join("syswow64"));
+    }
+    let mut out = Vec::new();
+    for d in &dirs {
+        for n in &names {
+            let Some(p) = crate::prefix::find_case_insensitive(d, n) else { continue };
+            let Ok(data) = fs::read(&p) else { continue };
+            if crate::pe::is_wine_builtin(&data) {
+                continue;
+            }
+            if let Some(v) = crate::pe::file_version(&data) {
+                out.push((p, v));
+            }
+        }
+    }
+    out
+}
+
+/// winetricks kurulumundan sonra: daha eski bir sürümle değiştirilen DLL'leri eski (yeni sürümlü) hâline döndürür.
+/// Bu runtime'lar geriye uyumludur; daha yeni olanı tutmak eskisine ihtiyaç duyan programı bozmaz, tersi bozar.
+/// Dönen: geri konan dosyalar için açıklamalar.
+fn keep_newer(before: Vec<(PathBuf, [u16; 4], Vec<u8>)>) -> Vec<String> {
+    let mut notes = Vec::new();
+    for (path, old_v, bytes) in before {
+        let Some(new_v) = crate::pe::file_version_of(&path) else { continue };
+        if new_v >= old_v {
+            continue;
+        }
+        let tmp = path.with_file_name(format!(".{}.drip-tmp", path.file_name().unwrap_or_default().to_string_lossy()));
+        let ok = fs::write(&tmp, &bytes).and_then(|_| fs::rename(&tmp, &path)).is_ok();
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        notes.push(if ok {
+            format!(
+                "kept the newer {name} {} (the installer had put the older {} in its place)",
+                crate::pe::version_string(old_v),
+                crate::pe::version_string(new_v)
+            )
+        } else {
+            format!("{name} was replaced by an OLDER version ({} → {}); could not put the newer one back", crate::pe::version_string(old_v), crate::pe::version_string(new_v))
+        });
+    }
+    notes
 }
 
 /// Adım uygulandıktan sonra (taze okunan prefix ile) gerçekten yerinde mi?
@@ -473,6 +555,7 @@ pub fn verify_step(step: &Step, prefix: &Prefix) -> Option<bool> {
             }))
         }
         Action::AppWinver { exe_name, to, .. } => Some(prefix.app_winver(exe_name).as_deref() == Some(to.as_str())),
+        Action::DxvkConf { path, settings, .. } => Some(crate::gfx::conf_has(path, settings)),
         Action::Gfx { layer, version, placement, exe_is_64, .. } => Some(crate::gfx::verify(*layer, prefix, placement, *exe_is_64, version)),
         Action::WineGecko { .. } => {
             let wi = crate::wineinst::WineInstall::for_prefix(&prefix.root, None);
@@ -507,7 +590,8 @@ pub fn verify(component: &Component, prefix: &Prefix) -> Option<bool> {
         }),
         "wine-mono" => Some(prefix.mono_installed()),
         // Ayar onarımları / DXVK: "kurulu" kavramı yok, adım bazında doğrulanır (verify_step)
-        "dll-overrides" | "winver" | "dxvk" | "vkd3d-proton" => None,
+        "dll-overrides" | "winver" | "dxvk" | "vkd3d-proton" | "dxvk-conf" => None,
+        "edgeupdate-off" => Some(!prefix.edgeupdate_service_enabled()),
         _ => None,
     };
     // Dosyadan kontrol edilebiliyorsa yalnızca ona güven (winetricks "kurdum" deyip
@@ -616,15 +700,22 @@ fn run_wine(runner: &Runner, prefix: &Prefix, args: &[OsString]) -> Result<()> {
 /// WINE yanında WINESERVER'ı da aynı kurulumdan ayarla (sürüm uyuşmazlığı olmasın).
 fn wine_env(c: &mut Command, wine: &Path) {
     c.env("WINE", wine);
-    if let Some(dir) = wine.parent() {
-        for name in ["wineserver", "wineserver64"] {
-            let ws = dir.join(name);
-            if ws.is_file() {
-                c.env("WINESERVER", ws);
-                break;
-            }
-        }
+    if let Some(ws) = wineserver_for(wine) {
+        c.env("WINESERVER", ws);
     }
+}
+
+/// wine ile aynı kurulumdaki wineserver. Ubuntu'da /usr/lib/wine/wineserver bir shell betiği
+/// (wineserver64/32'yi seçer); winetricks onun mimarisini anlayamayıp durur ("Unknown file arch") →
+/// önce gerçek ikililer, betik en son.
+fn wineserver_for(wine: &Path) -> Option<PathBuf> {
+    let dir = wine.parent()?;
+    let is_elf = |p: &Path| fs::File::open(p).and_then(|mut f| {
+        let mut b = [0u8; 4];
+        std::io::Read::read_exact(&mut f, &mut b).map(|_| b == *b"\x7fELF")
+    }).unwrap_or(false);
+    let candidates: Vec<PathBuf> = ["wineserver", "wineserver64", "wineserver32"].iter().map(|n| dir.join(n)).filter(|p| p.is_file()).collect();
+    candidates.iter().find(|p| is_elf(p)).or(candidates.first()).cloned()
 }
 
 /// `wineserver -w` — ama en fazla `limit` kadar. Prefix'te hiç kapanmayan bir servis
@@ -633,11 +724,7 @@ fn wait_wineserver(runner: &Runner, prefix: &Prefix, limit: Duration) -> bool {
     let Runner::Wine { wine, .. } = runner else {
         return true; // protontricks kendi bekler
     };
-    let ws = wine
-        .parent()
-        .map(|d| d.join("wineserver"))
-        .filter(|p| p.is_file())
-        .unwrap_or_else(|| PathBuf::from("wineserver"));
+    let ws = wineserver_for(wine).unwrap_or_else(|| PathBuf::from("wineserver"));
     let Ok(mut child) = Command::new(ws).arg("-w").env("WINEPREFIX", &prefix.root).spawn() else {
         return false;
     };
@@ -831,6 +918,10 @@ pub fn execute(step: &Step, runner: &Runner, prefix: &Prefix) -> Result<()> {
     match &step.action {
         Action::Unavailable(why) => bail!("{why}"),
         Action::Winetricks(verb) => {
+            let before: Vec<(PathBuf, [u16; 4], Vec<u8>)> = native_copies(step.component, prefix)
+                .into_iter()
+                .filter_map(|(p, v)| fs::read(&p).ok().map(|b| (p, v, b)))
+                .collect();
             let st = match runner {
                 Runner::Wine { wine, .. } => {
                     let mut c = Command::new("winetricks");
@@ -844,6 +935,9 @@ pub fn execute(step: &Step, runner: &Runner, prefix: &Prefix) -> Result<()> {
             }
             .context("could not run winetricks/protontricks")?;
             wait_wineserver(runner, prefix, SETTLE_TIMEOUT);
+            for note in keep_newer(before) {
+                eprintln!("[drip] {note}");
+            }
             if !st.success() {
                 bail!("winetricks {verb} failed (code {:?})", st.code());
             }
@@ -885,6 +979,7 @@ pub fn execute(step: &Step, runner: &Runner, prefix: &Prefix) -> Result<()> {
         }
         Action::Gfx { layer, version, placement, exe_is_64, .. } => install_gfx(runner, prefix, *layer, version, placement, *exe_is_64),
         Action::DisableEdgeUpdate => disable_edgeupdate(runner, prefix),
+        Action::DxvkConf { path, settings, .. } => crate::gfx::write_conf(path, settings),
         Action::WineMono { file } => {
             let version = file
                 .strip_prefix("wine-mono-")
@@ -906,6 +1001,33 @@ pub fn execute(step: &Step, runner: &Runner, prefix: &Prefix) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Sürüm düşürme koruması: winetricks daha eski bir DLL yazarsa yenisi geri konur, daha yenisini yazarsa dokunulmaz.
+    #[test]
+    fn keep_newer_puts_back_newer_dll() {
+        // Gerçek bir PE (wine'ın kernel32'si, 10.0.x); yoksa test atlanır
+        let Ok(orig) = fs::read("/usr/lib/x86_64-linux-gnu/wine/x86_64-windows/kernel32.dll") else { return };
+        let v = crate::pe::file_version(&orig).unwrap();
+        let mut newer = orig.clone();
+        let pos = newer.windows(4).position(|w| w == 0xFEEF04BDu32.to_le_bytes()).unwrap();
+        newer[pos + 14..pos + 16].copy_from_slice(&(v[2] + 1).to_le_bytes()); // build +1
+        let d = std::env::temp_dir().join(format!("drip-keepnewer-{}", std::process::id()));
+        fs::create_dir_all(&d).unwrap();
+        let p = d.join("x.dll");
+        // kurulumdan önce: daha yeni; kurulum eskisini yazar → geri konur
+        let before = vec![(p.clone(), crate::pe::file_version(&newer).unwrap(), newer.clone())];
+        fs::write(&p, &orig).unwrap();
+        let notes = keep_newer(before);
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].starts_with("kept the newer x.dll"), "{}", notes[0]);
+        assert_eq!(fs::read(&p).unwrap(), newer);
+        // kurulumdan önce: eski; kurulum yenisini yazar → dokunulmaz
+        let before = vec![(p.clone(), v, orig.clone())];
+        fs::write(&p, &newer).unwrap();
+        assert!(keep_newer(before).is_empty());
+        assert_eq!(fs::read(&p).unwrap(), newer);
+        let _ = fs::remove_dir_all(&d);
+    }
 
     #[test]
     fn appid_from_prefix() {

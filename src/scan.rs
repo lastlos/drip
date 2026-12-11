@@ -312,12 +312,46 @@ pub fn scan_with(exe: &Path, prefix: &Prefix, wine: Option<&Path>) -> Result<Sca
                 rep.override_fixes.insert(stem.clone(), None);
                 continue;
             }
+            if let Some(v) = ov
+                && !v.is_empty()
+                && v.split(',').all(|p| matches!(p.trim(), "n" | "native"))
+                && matches!(prefix.dll_state(dll, is_64), DllState::Builtin(_))
+                && !(env_overrides && is_dxvk_dll(dll))
+            {
+                rep.push(
+                    Some(rules::component("dll-overrides")),
+                    certainty,
+                    format!(
+                        "{dll} is set to load only a native copy ('{v}'), but only Wine's own copy is in the prefix, so it \
+                         fails to load ← {module}{delay_note}"
+                    ),
+                );
+                rep.override_fixes.insert(stem.clone(), Some("native,builtin".into()));
+                continue;
+            }
             match prefix.dll_state(dll, is_64) {
                 DllState::Absent
                     if imp.delay
                         && *in_tree_cache
                             .entry(dll.clone())
                             .or_insert_with(|| has_file_named(&root, dll, 4)) => {}
+                // DLL oyunun başka bir klasöründe: eksik runtime değil, program yanlış dizinden başlatılıyor
+                DllState::Absent
+                    if !imp.delay
+                        && let Some(found) = find_file_named(&root, dll, 4)
+                        && pe::read(&found).is_ok_and(|i| i.is_64 == is_64) =>
+                {
+                    let rel = found.parent().and_then(|d| d.strip_prefix(&root).ok()).map(|d| d.display().to_string()).unwrap_or_default();
+                    let folder = if rel.is_empty() { "the game folder".to_string() } else { format!("'{rel}'") };
+                    rep.push_problem(
+                        certainty,
+                        format!(
+                            "{dll} is not next to {module} but exists in {folder}: Windows only looks next to the exe, in \
+                             the working directory and in system folders. Start the program from that folder (in the \
+                             launcher: set the working directory to it) or start the exe the game's launcher normally starts"
+                        ),
+                    );
+                }
                 DllState::Absent => rep.push(
                     component,
                     certainty,
@@ -525,13 +559,28 @@ pub fn scan_with(exe: &Path, prefix: &Prefix, wine: Option<&Path>) -> Result<Sca
         }
     }
     if rep.uses_d3d || rep.uses_d3d12 {
-        for issue in crate::gfx::hardware_issues(exe) {
+        for issue in crate::gfx::hardware_issues(exe, is_64) {
             rep.push_problem(Certainty::Certain, issue);
+        }
+        if let Some((used, wanted)) = crate::gfx::wrong_gpu(exe)
+            && !(used.software() && !is_64)
+        {
+            rep.push(
+                Some(rules::component("dxvk-conf")),
+                Certainty::Certain,
+                format!(
+                    "DXVK ran on {} instead of {}: the game was given the slower card (dxvk.conf can pick the right one)",
+                    used.name, wanted.name
+                ),
+            );
         }
     }
 
     // 9. Oyunla gelen kurucular
     check_bundled_redists(&mut rep, prefix, &app_dir, is_64);
+
+    // 10. Anti-cheat: hiçbir bileşen çözmez; kullanıcı boşuna kurulum yapmasın
+    check_anticheat(&mut rep, &game_root(&app_dir));
 
     rep.findings.sort_by_key(|f| f.certainty);
     Ok(rep)
@@ -653,6 +702,64 @@ pub fn game_root(app_dir: &Path) -> PathBuf {
             }
         }
     root
+}
+
+/// Anti-cheat imzaları: (ad, dizin/dosya adları (küçük harf), Wine'da hiç çalışmayan çekirdek sürücüsü mü)
+const ANTICHEAT: &[(&str, &[&str], bool)] = &[
+    (
+        "EasyAntiCheat",
+        &["easyanticheat", "easyanticheat_x64.dll", "easyanticheat_eos_setup.exe", "easyanticheat_setup.exe", "start_protected_game.exe"],
+        false,
+    ),
+    ("BattlEye", &["battleye", "beclient_x64.dll", "beclient.dll", "beservice.exe", "beservice_x64.exe"], false),
+    ("nProtect GameGuard", &["gameguard", "gamemon.des", "gamemon64.des"], true),
+    ("XIGNCODE3", &["xigncode", "x3.xem", "xxd-0.xem"], true),
+    ("Anti-Cheat Expert (ACE)", &["anticheatexpert", "ace-base64.sys"], true),
+];
+
+fn check_anticheat(rep: &mut ScanReport, root: &Path) {
+    let mut hits: Vec<(&str, bool, PathBuf)> = Vec::new();
+    walk_redist(root, 2, &mut |p| {
+        let n = p.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+        for (name, sigs, kernel) in ANTICHEAT {
+            if sigs.contains(&n.as_str()) && !hits.iter().any(|(h, _, _)| h == name) {
+                hits.push((name, *kernel, p.to_path_buf()));
+            }
+        }
+    });
+    for (name, kernel, path) in hits {
+        if kernel {
+            rep.push_problem(
+                Certainty::Certain,
+                format!(
+                    "the game uses {name}, a kernel-level anti-cheat that does not run under Wine or Proton; the game \
+                     (or its online part) will not start, and no component can fix that"
+                ),
+            );
+            continue;
+        }
+        // Linux modülü (.so) oyunla geliyorsa geliştirici Proton desteğini büyük olasılıkla açmıştır
+        let dir = if path.is_dir() { path.clone() } else { path.parent().map(Path::to_path_buf).unwrap_or_default() };
+        let linux_module = fs::read_dir(&dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().to_ascii_lowercase().ends_with(".so"));
+        let support = if linux_module {
+            "The game ships its Linux module, so the developer has probably enabled Proton support."
+        } else {
+            "Whether the developer enabled Linux support: see areweanticheatyet.com."
+        };
+        rep.push_problem(
+            Certainty::Likely,
+            format!(
+                "the game uses {name}. It works only under Proton (Steam, or umu-based launchers with Steam's \
+                 \"Proton {name} Runtime\") and only if the developer enabled Linux support; plain Wine cannot start the \
+                 protected game. If the game fails on start or kicks you online, this is the likely cause, not a missing \
+                 component. {support}"
+            ),
+        );
+    }
 }
 
 /// Oyunların yanında getirdiği kurucular → hangi runtime'ı beklediklerinin ipucu.
@@ -816,10 +923,14 @@ fn satisfied(prefix: &Prefix, id: &str, is_64: bool) -> bool {
 }
 
 fn has_file_named(dir: &Path, name: &str, depth: u32) -> bool {
-    let mut found = false;
+    find_file_named(dir, name, depth).is_some()
+}
+
+fn find_file_named(dir: &Path, name: &str, depth: u32) -> Option<PathBuf> {
+    let mut found = None;
     walk_redist(dir, depth, &mut |p| {
-        if p.file_name().is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(name)) {
-            found = true;
+        if found.is_none() && p.file_name().is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(name)) {
+            found = Some(p.to_path_buf());
         }
     });
     found

@@ -28,6 +28,8 @@ pub struct PeInfo {
     pub clr_version: Option<String>,
     /// Alt sistem sürümü (MajorSubsystemVersion.Minor): programın istediği en eski Windows (6.0 = Vista)
     pub subsystem_version: (u16, u16),
+    /// IMAGE_FILE_LARGE_ADDRESS_AWARE: 32-bit programda 2 GB yerine 4 GB adres alanı
+    pub large_address_aware: bool,
 }
 
 pub fn read(path: &Path) -> Result<PeInfo> {
@@ -94,6 +96,7 @@ fn info<Pe: ImageNtHeaders>(f: &PeFile<Pe>, data: &[u8], is_64: bool) -> Result<
             let oh = f.nt_headers().optional_header();
             (oh.major_subsystem_version(), oh.minor_subsystem_version())
         },
+        large_address_aware: (chars & pe::IMAGE_FILE_LARGE_ADDRESS_AWARE) != pe::FileFlags(0),
     })
 }
 
@@ -140,6 +143,24 @@ pub fn export_names(data: &[u8]) -> Result<BTreeSet<String>> {
     collect(&PeFile::<ImageNtHeaders32>::parse(data)?)
 }
 
+/// VS_FIXEDFILEINFO'daki dosya sürümü (a.b.c.d). Kaynak bölümünü ayrıştırmak yerine imzayı arar:
+/// 0xFEEF04BD, dwStrucVersion, dwFileVersionMS, dwFileVersionLS.
+pub fn file_version(data: &[u8]) -> Option<[u16; 4]> {
+    const SIG: [u8; 4] = 0xFEEF04BDu32.to_le_bytes();
+    let pos = data.windows(4).position(|w| w == SIG)?;
+    let word = |o: usize| data.get(pos + o..pos + o + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+    let (ms, ls) = (word(8)?, word(12)?);
+    Some([(ms >> 16) as u16, ms as u16, (ls >> 16) as u16, ls as u16])
+}
+
+pub fn file_version_of(path: &Path) -> Option<[u16; 4]> {
+    file_version(&std::fs::read(path).ok()?)
+}
+
+pub fn version_string(v: [u16; 4]) -> String {
+    format!("{}.{}.{}.{}", v[0], v[1], v[2], v[3])
+}
+
 /// Wine'ın prefix'e koyduğu kendi DLL'lerinde 0x40'ta bu imzalardan biri bulunur.
 pub fn is_wine_builtin(data: &[u8]) -> bool {
     data.get(0x40..0x60).is_some_and(|h| {
@@ -164,6 +185,23 @@ mod tests {
         assert!(info.imports.iter().any(|i| i.dll == "kernel32.dll" && !i.functions.is_empty()));
         assert!(info.clr_version.is_none());
         assert!(is_wine_builtin(&data));
+        // hostname.exe'de sürüm kaynağı yok; wine'ın kernel32'si Windows 10 sürümünü taşır
+        assert_eq!(file_version(&data), None);
+        let k32 = Path::new(HOSTNAME).with_file_name("kernel32.dll");
+        if let Some(v) = file_version_of(&k32) {
+            assert_eq!(v[0], 10, "{v:?}");
+        }
+    }
+
+    #[test]
+    fn fixed_file_info_signature() {
+        let mut d = vec![0u8; 16];
+        d.extend_from_slice(&0xFEEF04BDu32.to_le_bytes());
+        d.extend_from_slice(&0x0001_0000u32.to_le_bytes());
+        d.extend_from_slice(&((14u32 << 16) | 44).to_le_bytes());
+        d.extend_from_slice(&((35208u32 << 16) | 2).to_le_bytes());
+        assert_eq!(file_version(&d), Some([14, 44, 35208, 2]));
+        assert_eq!(file_version(b"yok"), None);
     }
 
     #[test]

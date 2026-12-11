@@ -73,6 +73,9 @@ enum Command {
         /// The program the fix is for (needed for the Windows version and DXVK fixes; implied by TARGET)
         #[arg(long)]
         exe: Option<PathBuf>,
+        /// Back up the whole prefix first (all files), not just the registry
+        #[arg(long)]
+        full_backup: bool,
     },
     /// Graphics layers (DXVK for Direct3D 8-11, vkd3d-proton for Direct3D 12): what a program uses, whether it
     /// suits the graphics card; switch versions or turn a layer off ("wine": Wine's own Direct3D)
@@ -96,12 +99,52 @@ enum Command {
         /// List known versions
         #[arg(long)]
         list: bool,
+        /// Back up the whole prefix first (all files), not just the registry
+        #[arg(long)]
+        full_backup: bool,
         /// Do not ask for confirmation
         #[arg(short = 'y', long)]
         yes: bool,
         /// Skip the backup
         #[arg(long)]
         no_backup: bool,
+    },
+    /// Check a whole prefix without a program: Wine Gecko/Mono, broken DLL overrides, EdgeUpdate, DXVK vs the
+    /// graphics card, disk space and the Linux libraries Wine needs. `--fix` repairs what it can
+    #[command(alias = "health")]
+    Check {
+        /// Prefix (default: $WINEPREFIX, then ~/.wine)
+        prefix: Option<PathBuf>,
+        /// Wine binary to repair with (default: the one that runs this prefix)
+        #[arg(long)]
+        wine: Option<PathBuf>,
+        /// Repair what can be repaired (required items; add --all for the optional ones)
+        #[arg(long)]
+        fix: bool,
+        /// With --fix: optional items too
+        #[arg(long)]
+        all: bool,
+        /// Back up the whole prefix first (all files), not just the registry
+        #[arg(long)]
+        full_backup: bool,
+        /// Do not ask for confirmation
+        #[arg(short = 'y', long)]
+        yes: bool,
+        /// Skip the backup
+        #[arg(long)]
+        no_backup: bool,
+    },
+    /// Print a Markdown summary for a bug report (system, graphics card and driver, Wine, prefix, findings);
+    /// your home directory is shown as ~. For a program, the last `drip run`, or a whole prefix
+    Bugreport {
+        /// .exe path or PID (omit for a prefix check)
+        target: Option<String>,
+        /// Prefix
+        #[arg(long)]
+        prefix: Option<PathBuf>,
+        /// Use the last `drip run` log
+        #[arg(long)]
+        last: bool,
     },
     /// Back up a prefix's registry by hand (undo with `restore`)
     #[command(alias = "yedekle")]
@@ -112,6 +155,10 @@ enum Command {
         /// Reason shown in the backup list
         #[arg(long, alias = "not", default_value = "manual backup")]
         note: String,
+        /// Back up the whole prefix (all files, as a .tar.zst), not just the registry. Large and slow;
+        /// at most 2 are kept per prefix
+        #[arg(long)]
+        full: bool,
     },
     /// Restore a registry backup taken before `fix`
     #[command(alias = "geri-al")]
@@ -141,6 +188,10 @@ enum Command {
         /// Do not pass the program's stderr through (show findings only)
         #[arg(short, long)]
         quiet: bool,
+        /// Show the program only this many CPU cores (for old games that crash or stutter on many cores).
+        /// Works with Proton / GE-Proton Wine builds (WINE_CPU_TOPOLOGY); plain Wine ignores it
+        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..=256))]
+        cpus: Option<u32>,
         /// Command to run (e.g. wine game.exe)
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         command: Vec<OsString>,
@@ -158,7 +209,8 @@ fn main() -> anyhow::Result<()> {
         Command::Ps { all, no_env } => cmd_ps(all, !no_env),
         Command::Log { file } => cmd_log(&file)?,
         Command::Scan { target, prefix } => cmd_scan(&target, prefix)?,
-        Command::Fix { target, prefix, wine, last, log, components, all, yes, list, no_backup, exe } => {
+        Command::Fix { target, prefix, wine, last, log, components, all, yes, list, no_backup, exe, full_backup } => {
+            FULL_BACKUP.store(full_backup, std::sync::atomic::Ordering::Relaxed);
             if list {
                 for c in drip::rules::COMPONENTS {
                     println!("{:<20} {:<32} {}", c.id, c.name, c.install_hint());
@@ -170,7 +222,8 @@ fn main() -> anyhow::Result<()> {
                 std::process::exit(1);
             }
         }
-        Command::Graphics { target, prefix, dxvk, vkd3d, wine, list, yes, no_backup } => {
+        Command::Graphics { target, prefix, dxvk, vkd3d, wine, list, yes, no_backup, full_backup } => {
+            FULL_BACKUP.store(full_backup, std::sync::atomic::Ordering::Relaxed);
             if list {
                 for layer in drip::gfx::Layer::ALL {
                     println!("{} ({}):", layer.name(), layer.api());
@@ -187,14 +240,26 @@ fn main() -> anyhow::Result<()> {
                 std::process::exit(1);
             }
         }
-        Command::Backup { prefix, note } => {
-            let b = drip::backup::create(&prefix, &note)?;
-            println!("Registry backup: {}  (undo with: drip restore {})", b.dir.display(), b.name());
+        Command::Check { prefix, wine, fix, all, yes, no_backup, full_backup } => {
+            FULL_BACKUP.store(full_backup, std::sync::atomic::Ordering::Relaxed);
+            if !cmd_check(prefix, wine, fix, all, yes, no_backup)? {
+                std::process::exit(1);
+            }
+        }
+        Command::Bugreport { target, prefix, last } => cmd_bugreport(target, prefix, last)?,
+        Command::Backup { prefix, note, full } => {
+            if full {
+                let b = full_backup(&prefix, &note)?;
+                println!("Whole-prefix backup: {}  (undo with: drip restore {})", b.dir.display(), b.name());
+            } else {
+                let b = drip::backup::create(&prefix, &note)?;
+                println!("Registry backup: {}  (undo with: drip restore {})", b.dir.display(), b.name());
+            }
         }
         Command::Restore { name, prefix, list, yes } => cmd_restore(name, prefix, list, yes)?,
         Command::Config { key, value } => cmd_config(key, value)?,
-        Command::Run { quiet, command } => {
-            let code = cmd_run(command, quiet)?;
+        Command::Run { quiet, cpus, command } => {
+            let code = cmd_run(command, quiet, cpus)?;
             std::process::exit(code);
         }
     }
@@ -224,7 +289,11 @@ fn cmd_restore(name: Option<String>, prefix: Option<PathBuf>, list: bool, yes: b
             println!("No backups yet.");
         }
         for b in &all {
-            println!("{}\n    date   : {}\n    prefix : {}\n    reason : {}", b.name(), backup::local_time(b.time), b.prefix.display(), b.reason);
+            let kind = match &b.archive {
+                Some(a) => format!("\n    kind   : whole prefix ({})", drip::check::human_size(std::fs::metadata(a).map(|m| m.len()).unwrap_or(0))),
+                None => String::new(),
+            };
+            println!("{}\n    date   : {}\n    prefix : {}\n    reason : {}{kind}", b.name(), backup::local_time(b.time), b.prefix.display(), b.reason);
         }
         return Ok(());
     }
@@ -258,6 +327,19 @@ fn cmd_restore(name: Option<String>, prefix: Option<PathBuf>, list: bool, yes: b
     println!("backup : {}  ({})", b.name(), backup::local_time(b.time));
     println!("prefix : {}", b.prefix.display());
     println!("reason : {}", b.reason);
+    if b.is_full() {
+        println!("\nThis is a WHOLE-PREFIX backup: the prefix goes back exactly to {}.", backup::local_time(b.time));
+        println!("Everything written into the prefix since then is undone, including game saves stored inside it.");
+        println!("The current prefix is not deleted: it is moved next to it as .<name>.drip-old-<time>.");
+        if !yes && !confirm("Restore the whole prefix?")? {
+            println!("Cancelled, nothing was changed.");
+            return Ok(());
+        }
+        let old = backup::restore(b)?.unwrap_or_default();
+        println!("Restored. The previous prefix was moved to: {}", old.display());
+        println!("Delete it when everything works (it uses as much space as the prefix).");
+        return Ok(());
+    }
     let added = backup::added_files(b);
     if !added.is_empty() {
         println!("\nFiles added after the backup (kept, for information only):");
@@ -292,6 +374,27 @@ fn cmd_restore(name: Option<String>, prefix: Option<PathBuf>, list: bool, yes: b
     Ok(())
 }
 
+/// Tam yedek: prefix'te Wine çalışmıyor olmalı (çalışırken kopyalanan registry/dosyalar tutarsız olur).
+fn full_backup(prefix: &std::path::Path, note: &str) -> anyhow::Result<drip::backup::Backup> {
+    use drip::backup;
+    let canon = backup::canonical_prefix(prefix);
+    let busy = process::find_wine_processes(true)
+        .into_iter()
+        .any(|p| p.prefix.as_deref().map(backup::canonical_prefix).as_ref() == Some(&canon));
+    if busy {
+        anyhow::bail!("Wine programs are running in this prefix; close them first (a copy taken while they run is inconsistent)");
+    }
+    let size = backup::dir_size(&canon);
+    println!("Backing up the whole prefix ({}); this can take a while…", drip::check::human_size(size));
+    if let Some(dir) = backup::backups_dir()
+        && let Some(free) = drip::check::free_space(&dir)
+        && free < size
+    {
+        anyhow::bail!("not enough free space for the backup ({} free, the prefix is {})", drip::check::human_size(free), drip::check::human_size(size));
+    }
+    backup::create_full(&canon, note)
+}
+
 fn cmd_graphics(
     target: &str,
     prefix_arg: Option<PathBuf>,
@@ -310,7 +413,8 @@ fn cmd_graphics(
     println!("program : {} ({}-bit)", exe.display(), if is_64 { 64 } else { 32 });
     println!("prefix  : {}", prefix_path.display());
     for g in gfx::gpus() {
-        println!("GPU     : {} — Vulkan {}.{}{}", g.name, g.api.0, g.api.1, if g.software() { " (software)" } else { "" });
+        let driver = if g.driver.is_empty() { String::new() } else { format!(", driver {}", g.driver) };
+        println!("GPU     : {} — Vulkan {}.{}{driver}{}", g.name, g.api.0, g.api.1, if g.software() { " (software)" } else { "" });
     }
     if gfx::launcher_managed(&prefix_path) {
         println!("          a launcher manages this prefix and copies its own DXVK/vkd3d-proton on every start;");
@@ -339,7 +443,7 @@ fn cmd_graphics(
             steps.push(Step { component: drip::rules::component(layer.id()), action: install::gfx_action(layer, &prefix, &exe, Some(&v)) });
         }
     }
-    let issues = gfx::hardware_issues(&exe);
+    let issues = gfx::hardware_issues(&exe, is_64);
     if !issues.is_empty() {
         println!();
         for i in issues {
@@ -428,8 +532,14 @@ fn notify(summary: &str, body: &str) {
     let _ = std::process::Command::new("notify-send").args(["--app-name=DRIP", summary, body]).spawn();
 }
 
-fn cmd_run(command: Vec<OsString>, quiet: bool) -> anyhow::Result<i32> {
-    let opts = RunOptions { echo: !quiet };
+fn cmd_run(command: Vec<OsString>, quiet: bool, cpus: Option<u32>) -> anyhow::Result<i32> {
+    if let Some(n) = cpus {
+        eprintln!(
+            "[drip] showing the program {n} CPU core(s) (WINE_CPU_TOPOLOGY={}); only Proton / GE-Proton Wine builds read this",
+            runner::cpu_topology(n)
+        );
+    }
+    let opts = RunOptions { echo: !quiet, cpus };
     let outcome = runner::run(&command, &opts, |f| {
         let msg = match f {
             NewFinding::Component(c, e) => {
@@ -614,6 +724,98 @@ fn cmd_fix(a: FixArgs) -> anyhow::Result<bool> {
     apply_steps(&steps, &runner, &prefix_path, a.yes, a.no_backup)
 }
 
+fn cmd_check(prefix: Option<PathBuf>, wine: Option<PathBuf>, fix: bool, all: bool, yes: bool, no_backup: bool) -> anyhow::Result<bool> {
+    use anyhow::Context;
+    use drip::install;
+    use drip::prefix::Prefix;
+    use drip::scan::Certainty;
+    let prefix_path = prefix
+        .or_else(runner::prefix_from_env)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".wine")))
+        .context("could not determine the prefix; pass it: drip check <prefix>")?;
+    let source = if wine.is_some() { "given with --wine" } else { "" };
+    let runner = install::choose_runner(&prefix_path, wine, source).ok();
+    let rep = drip::check::check(&prefix_path, runner.as_ref())?;
+    println!("prefix : {}", prefix_path.display());
+    for i in &rep.info {
+        println!("         {i}");
+    }
+    if rep.launcher {
+        println!("         managed by a launcher (Steam/Proton, Lutris …): it sets DLL overrides and graphics layers at start");
+    }
+    if rep.is_healthy() {
+        println!("\nNo problems found.");
+        return Ok(true);
+    }
+    println!();
+    for f in &rep.findings {
+        let tag = match (f.problem, f.certainty) {
+            (true, _) => "PROBLEM ",
+            (false, Certainty::Certain) => "REQUIRED",
+            (false, Certainty::Likely) => "optional",
+        };
+        let what = f.component.map(|c| format!("{}: ", c.name)).unwrap_or_default();
+        println!("  [{tag}] {what}{}", f.reason);
+    }
+    let comps = rep.components();
+    if comps.is_empty() {
+        println!("\nNothing DRIP can repair by itself; the problems above say what to do.");
+        return Ok(true);
+    }
+    if !fix {
+        let ids: Vec<&str> = comps.iter().map(|(c, _)| c.id).collect();
+        println!("\nRepair: drip check {} --fix{}   (or: drip fix --prefix {} -c {})",
+            prefix_path.display(),
+            if comps.iter().any(|(_, c)| *c == Certainty::Likely) { " [--all]" } else { "" },
+            prefix_path.display(),
+            ids.join(" -c "));
+        return Ok(true);
+    }
+    let runner = runner.context("no Wine found to repair with; pass --wine")?;
+    let prefix = Prefix::new(&prefix_path);
+    let selected: Vec<&'static drip::rules::Component> =
+        comps.iter().filter(|(_, c)| all || *c == Certainty::Certain).map(|(c, _)| *c).collect();
+    if selected.is_empty() {
+        println!("\nOnly optional items; add --all to repair them.");
+        return Ok(true);
+    }
+    let needs_verbs = selected.iter().any(|c| matches!(c.installer, drip::rules::Installer::Winetricks(_)));
+    let verbs = if needs_verbs { install::winetricks_verbs()? } else { Default::default() };
+    let steps = install::plan_for(&selected, &prefix, &verbs, &runner, None);
+    println!("\ninstalls with: {}", runner.describe());
+    apply_steps(&steps, &runner, &prefix_path, yes, no_backup)
+}
+
+fn cmd_bugreport(target: Option<String>, prefix: Option<PathBuf>, last: bool) -> anyhow::Result<()> {
+    use anyhow::Context;
+    use drip::bugreport::{Subject, markdown};
+    if last {
+        let kv = read_kv(&runner::state_dir().context("HOME is not set")?.join("runs/son-calistirma"));
+        let log = kv.get("log").map(PathBuf::from).context("no `drip run` yet")?;
+        let pfx = prefix
+            .or_else(|| kv.get("prefix").filter(|s| !s.is_empty()).map(PathBuf::from))
+            .context("the last run has no prefix; pass --prefix")?;
+        let file = std::fs::File::open(&log).with_context(|| format!("could not open {}", log.display()))?;
+        let rep = drip::log::analyze(std::io::BufReader::new(file))?;
+        print!("{}", markdown(&Subject::Log { report: &rep, log: Some(&log) }, &pfx, None));
+        return Ok(());
+    }
+    if let Some(t) = target {
+        let (exe, pfx, wine) = resolve_target(&t, prefix)?;
+        let rep = drip::scan::scan_with(&exe, &drip::prefix::Prefix::new(&pfx), wine.as_deref())?;
+        print!("{}", markdown(&Subject::Scan(&rep), &pfx, wine.as_deref()));
+        return Ok(());
+    }
+    let pfx = prefix
+        .or_else(runner::prefix_from_env)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".wine")))
+        .context("pass a program, --last or --prefix")?;
+    let runner = drip::install::choose_runner(&pfx, None, "").ok();
+    let rep = drip::check::check(&pfx, runner.as_ref())?;
+    print!("{}", markdown(&Subject::Health(&rep), &pfx, None));
+    Ok(())
+}
+
 fn step_label(s: &drip::install::Step) -> String {
     use drip::install::Action;
     match &s.action {
@@ -624,6 +826,9 @@ fn step_label(s: &drip::install::Step) -> String {
 }
 
 /// Planı göster → onay → yedek (registry + değişecek dosyalar) → uygula → doğrula → özet.
+/// `--full-backup`: apply_steps registry yedeği yerine tam prefix yedeği alır
+static FULL_BACKUP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn apply_steps(
     steps: &[drip::install::Step],
     runner: &drip::install::Runner,
@@ -675,9 +880,13 @@ fn apply_steps(
 
     if !no_backup {
         let ids: Vec<&str> = runnable.iter().map(|s| s.component.id).collect();
-        match drip::backup::create(prefix_path, &format!("fix {}", ids.join(" "))) {
+        let full = FULL_BACKUP.load(std::sync::atomic::Ordering::Relaxed);
+        let reason = format!("fix {}", ids.join(" "));
+        let made = if full { full_backup(prefix_path, &reason) } else { drip::backup::create(prefix_path, &reason) };
+        match made {
             Ok(b) => {
-                println!("\nRegistry backup: {}  (undo with: drip restore {})", b.dir.display(), b.name());
+                let what = if full { "Whole-prefix backup" } else { "Registry backup" };
+                println!("\n{what}: {}  (undo with: drip restore {})", b.dir.display(), b.name());
                 let files: Vec<PathBuf> = runnable.iter().flat_map(|s| install::files_touched(s, &prefix)).collect();
                 if let Err(e) = drip::backup::save_files(&b, &files) {
                     bail!("could not back up the files this changes: {e:#}\nPass --no-backup to install anyway.");

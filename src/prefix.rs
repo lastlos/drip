@@ -307,6 +307,26 @@ impl Prefix {
     }
 
     /// Programa özel Windows sürümü: HKCU\Software\Wine\AppDefaults\<exe>\Version
+    /// Override'ı YALNIZCA native olan ("n", "native") ama system32/syswow64'te yalnızca Wine'ın kendi kopyası
+    /// bulunan DLL'ler: Wine bunları hiç yükleyemez ("Failed to load module … c0000135", +module ile doğrulandı).
+    /// Genelde DXVK/runtime kaldırıldıktan sonra kalan override'lar.
+    pub fn native_only_without_native(&self) -> Vec<String> {
+        let mut dirs = vec![self.windows().join("system32")];
+        if self.is_64bit() {
+            dirs.push(self.windows().join("syswow64"));
+        }
+        self.dll_overrides()
+            .into_iter()
+            .filter(|(_, v)| !v.is_empty() && v.split(',').all(|p| matches!(p.trim(), "n" | "native")))
+            .filter(|(stem, _)| {
+                let copies: Vec<PathBuf> =
+                    dirs.iter().filter_map(|d| find_case_insensitive(d, &format!("{stem}.dll"))).collect();
+                !copies.is_empty() && copies.iter().all(|p| file_is_wine_builtin(p))
+            })
+            .map(|(stem, _)| stem)
+            .collect()
+    }
+
     pub fn app_winver(&self, exe_name: &str) -> Option<String> {
         self.user_registry()
             .value(&format!(r"Software\Wine\AppDefaults\{exe_name}"), "Version")

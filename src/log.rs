@@ -11,6 +11,9 @@
 //!   err:mshtml:load_gecko Could not find Wine Gecko. HTML rendering will be disabled.  (wine 9 mshtml.dll)
 //!   DXVK: "Skipping: Device does not support …", "DXVK: No adapters found", "Failed to create Vulkan instance"
 //!   ShellExecuteEx failed: Bad EXE format for …  (64-bit exe + 32-bit prefix; yalnız İngilizce yerel ayarda)
+//!   err:winediag:… Wine'ın sistemde eksik gördüğü parçalar (GStreamer, ntlm_auth, GnuTLS, Vulkan …; host.rs)
+//!   wine: Unhandled illegal instruction  (işlemcide olmayan komut; cpu.rs)
+//!   err:virtual:… out of memory for allocation  (32-bit programın adres alanı doldu)
 
 use crate::rules::{self, Component};
 use regex::Regex;
@@ -125,6 +128,10 @@ static RE_NETFX: LazyLock<Regex> =
 static RE_NET_RUNTIME: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)install (?:or update )?\.NET (Desktop |Core )?Runtime (\d+)").unwrap());
 /// Daha yeni Windows isteyen pencereler
+/// "Ekran kartı desteklenmiyor" pencereleri → dxvk.conf ile üretici kimliğini değiştir
+static RE_GPU_REFUSED: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:unsupported|not supported|incompatible|unknown|unrecogni[sz]ed)[^.\n]{0,30}\b(?:graphics|video|display) (?:card|adapter|hardware|device)|(?:graphics|video|display) (?:card|adapter|hardware|device)[^.\n]{0,40}(?:is not supported|not supported|unsupported|does not meet|doesn't meet|below the minimum)").unwrap()
+});
 static RE_WINVER: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)(?:requires?|need(?:s|ed)?|only (?:runs|works) on|supported on|run on)[^.\n]{0,20}\bWindows (?:7|8|8\.1|10|11|Vista)\b|(?:operating system|windows version|os version) (?:is )?(?:not supported|unsupported|too old)|unsupported (?:operating system|windows version)").unwrap()
 });
@@ -217,6 +224,68 @@ fn unescape(s: &str) -> String {
     s.replace("\\\\", "\\")
 }
 
+static RE_GST: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"GStreamer doesn't support (.+?), please install appropriate plugins").unwrap());
+
+/// Wine'ın "winediag" uyarıları ve benzerleri: Linux tarafında eksik parça → ne kurulacağı (dağıtıma göre).
+/// Metinler Wine 9.0 kaynağından (host.rs başındaki liste).
+fn winediag(line: &str) -> Option<String> {
+    use crate::host::{Need, install_hint};
+    if let Some(c) = RE_GST.captures(line) {
+        return Some(format!(
+            "Wine could not play media ({}) because GStreamer plugins are missing; videos may stay black or the \
+             program may crash: {}",
+            c[1].trim_start_matches("GStreamer doesn't support ").trim(),
+            install_hint(Need::GStreamer)
+        ));
+    }
+    let has = |s: &str| line.contains(s);
+    Some(if has("ntlm_auth was not found") {
+        format!("ntlm_auth is missing (Windows sign-in/NTLM authentication fails without it): {}", install_hint(Need::NtlmAuth))
+    } else if has("failed to load libgnutls") {
+        format!("Wine could not load GnuTLS (HTTPS and encryption fail): {}", install_hint(Need::GnuTls))
+    } else if has("winediag") && (has("Failed to load Vulkan.") || has("Failed to load Vulkan library.")) {
+        format!(
+            "Wine could not load Vulkan, so Direct3D 12 / DXVK cannot start: {} — for 32-bit programs: {}",
+            install_hint(Need::Vulkan),
+            install_hint(Need::Vulkan32)
+        )
+    } else if has("Too many open files, ulimit -n") {
+        "the program ran out of open files; raise the limit (ulimit -n 524288, or DefaultLimitNOFILE=524288 in \
+         /etc/systemd/system.conf and user.conf, then log in again)"
+            .to_string()
+    } else if has("No software synthesizer midi port found") {
+        format!("MIDI music will be silent: no software synthesizer; {}", install_hint(Need::Midi))
+    } else if has("requires libv4l2") {
+        format!("the webcam cannot be used without libv4l2: {}", install_hint(Need::V4l))
+    } else if has("No ODBC drivers could be found") {
+        "the program wants a database (ODBC) driver; install unixODBC and the driver it needs".to_string()
+    } else if has("tried to create a window, but no driver could be loaded") {
+        "Wine could not open a window: no display driver. Start it from a desktop session (DISPLAY/WAYLAND_DISPLAY set); \
+         if you are in one, Wine's X11 libraries (32-bit too) are missing"
+            .to_string()
+    } else if has("likely the result of a broken .NET installation") {
+        "the program called a function that only a broken .NET installation calls; reinstall .NET in this prefix \
+         (drip fix -c dotnet48) or remove the half-installed one"
+            .to_string()
+    } else if has("You may be missing a libnss plugin") {
+        "name lookups fail (getaddrinfo EBUSY): a 32-bit NSS plugin your system uses is missing (for example the \
+         :i386 / lib32 version of libnss-mdns or libnss-systemd)"
+            .to_string()
+    } else if has("16-bit LDT support may be missing") {
+        "this is a 16-bit Windows program; it needs 16-bit LDT support in the kernel (sudo sysctl -w abi.ldt16=1); \
+         some kernels are built without it"
+            .to_string()
+    } else if has("out of memory for allocation") {
+        "the program ran out of memory address space. If it is a 32-bit program: Proton/GE-Proton give 32-bit \
+         programs 4 GB (WINE_LARGE_ADDRESS_AWARE=1, on by default there); plain Wine gives 4 GB only to programs marked \
+         Large Address Aware, others get 2 GB"
+            .to_string()
+    } else {
+        return None;
+    })
+}
+
 pub fn analyze_line(report: &mut Report, line_no: usize, line: &str) {
     let ev = |symptom| Evidence { line_no, line: line.trim_end().to_string(), symptom };
 
@@ -258,6 +327,9 @@ pub fn analyze_line(report: &mut Report, line_no: usize, line: &str) {
         if RE_WINVER.is_match(&text) {
             report.add(rules::component("winver"), e.clone());
         }
+        if RE_GPU_REFUSED.is_match(&text) {
+            report.add(rules::component("dxvk-conf"), e.clone());
+        }
         // "MSVCP140.dll bulunamadı" türü pencerelerdeki DLL adları → bileşen
         for m in RE_DLL_NAME.find_iter(&text) {
             if let Some(comp) = rules::component_for_dll(m.as_str()) {
@@ -292,6 +364,10 @@ pub fn analyze_line(report: &mut Report, line_no: usize, line: &str) {
                 c[1].trim()
             ),
         }));
+        return;
+    }
+    if let Some(text) = winediag(line) {
+        report.add_problem(ev(Symptom::Problem { text }));
         return;
     }
     if RE_ILLEGAL.is_match(line) {
@@ -506,6 +582,25 @@ mod tests {
         assert_eq!(ids, ["vkd3d-proton"]);
         assert!(matches!(&r.detections[0].evidence[0].symptom, Symptom::Problem { text } if text.contains("vkd3d-proton 2.8")));
         assert!(matches!(&r.problems[0].symptom, Symptom::Problem { text } if text.contains("illegal processor instruction")));
+        // winediag (Wine 9.0 kaynağındaki metinler)
+        let r = run(concat!(
+            "0130:err:winediag:h264_decoder_create GStreamer doesn't support H.264 decoding, please install appropriate plugins\n",
+            "0024:err:winediag:ntlm_check_version ntlm_auth was not found. Make sure that ntlm_auth >= 3.0.25 is in your path. Usually, you can find it in the winbind package of your distribution.\n",
+            "0024:err:winediag:process_attach failed to load libgnutls, no support for encryption\n",
+            "0024:err:winediag:wined3d_dll_init Setting maximum allowed wined3d GL version to 4.6.\n",
+        ));
+        assert!(r.detections.is_empty());
+        assert_eq!(r.problems.len(), 3, "{:?}", r.problems);
+        assert!(matches!(&r.problems[0].symptom, Symptom::Problem { text } if text.contains("H.264") && text.contains("GStreamer")));
+        // Ekran kartını reddeden pencere → dxvk-conf; sıradan pencere değil
+        let r = run(concat!(
+            "0024:trace:msgbox:MSGBOX_OnInit L\"Your graphics card is not supported. Minimum: GeForce GTX 660\"\n",
+            "0024:trace:msgbox:MSGBOX_OnInit L\"Unsupported video card detected\"\n",
+            "0024:trace:msgbox:MSGBOX_OnInit L\"Please update your graphics card driver to the latest version\"\n",
+        ));
+        let ids: Vec<_> = r.detections.iter().map(|d| d.component.id).collect();
+        assert_eq!(ids, ["dxvk-conf"]);
+        assert_eq!(r.detections[0].evidence.len(), 2);
         // Sorunsuz DXVK logu ve sıradan pencereler yanlış alarm vermez
         let r = run(concat!(
             "info:  DXVK: v2.1-5-g08118131\n",

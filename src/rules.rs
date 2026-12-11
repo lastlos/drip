@@ -106,6 +106,8 @@ pub static COMPONENTS: &[Component] = &[
     Component { id: "winver", name: "Windows version for this program", installer: Installer::Custom },
     Component { id: "dxvk", name: "DXVK (Direct3D 8-11 on Vulkan)", installer: Installer::Custom },
     Component { id: "vkd3d-proton", name: "vkd3d-proton (Direct3D 12 on Vulkan)", installer: Installer::Custom },
+    Component { id: "dxvk-conf", name: "DXVK settings (dxvk.conf)", installer: Installer::Custom },
+    Component { id: "edgeupdate-off", name: "Turn off the EdgeUpdate services", installer: Installer::Custom },
 ];
 
 pub fn find_component(id: &str) -> Option<&'static Component> {
@@ -252,6 +254,16 @@ static OCX_EXACT: &[(&str, &str)] = &[
 ];
 
 /// Önek eşleşmesi → bileşen id (sıra önemli: daha özel önek önce)
+/// Bir bileşenin kurduğu bilinen DLL'ler (tablodaki karşılıklar; sürüm düşürme koruması için).
+pub fn dlls_of(component_id: &str) -> Vec<String> {
+    DLL_EXACT
+        .iter()
+        .filter(|(_, id)| *id == component_id)
+        .map(|(n, _)| format!("{n}.dll"))
+        .chain(OCX_EXACT.iter().filter(|(_, id)| *id == component_id).map(|(n, _)| format!("{n}.ocx")))
+        .collect()
+}
+
 static DLL_PREFIX: &[(&str, &str)] = &[
     ("api-ms-win-crt-", "vcrun2022"),
     ("d3dx9_", "d3dx9"),
