@@ -1,6 +1,6 @@
 # Maintainer: lastlos <https://github.com/lastlos>
 pkgname=drip
-pkgver=0.3.1
+pkgver=0.4.0
 pkgrel=1
 pkgdesc="Find and install missing runtimes (WebView2, Visual C++, .NET, DirectX) for Windows programs under Wine and Proton"
 arch=('x86_64')
