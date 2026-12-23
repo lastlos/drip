@@ -42,10 +42,12 @@ DRIP finds the missing runtime. It reads the program's files without running it,
   - pieces missing from Linux that Wine reports itself: GStreamer plugins (video), `ntlm_auth`, GnuTLS, 32-bit Vulkan, … with the package to install for your distribution
   - a game that refuses your graphics card: DRIP writes a `dxvk.conf` that reports another vendor, or picks the right card on PRIME laptops
 - **Repairs, not just packages.** DLL overrides are fixed, and the Windows version is raised for that one program only (other programs in the prefix are not affected). If an installer would replace a DLL with an older version, DRIP puts the newer one back.
-- **Prefix health.** `drip check` (or **Prefix health** in the app) looks over a whole prefix without a program: an older Wine than the prefix, missing Wine Mono/Gecko, broken overrides, the EdgeUpdate service that keeps Wine from exiting, a broken WebView2, low disk space and Linux libraries the prefix needs.
+- **Prefix health.** `drip check` (or **Prefix health** in the app) looks over a whole prefix without a program: an older Wine than the prefix, missing Wine Mono/Gecko, broken overrides, the EdgeUpdate service that keeps Wine from exiting, a broken WebView2, low disk space, missing fonts (Arial, Chinese/Japanese/Korean), a low `vm.max_map_count` and Linux libraries the prefix needs.
 - **Bug reports.** `drip bugreport` (or **Copy report** in the app) prints a Markdown summary of your system, graphics driver, Wine and the findings, with home paths hidden, ready to paste into an issue.
+- **Update notice.** The app asks GitHub once a day whether a new version is out and tells you. It never installs anything by itself, sends nothing about you, and can be turned off in Settings.
 - **Graphics layers.** DXVK (Direct3D 8–11) and vkd3d-proton (Direct3D 12) translate Direct3D to Vulkan. If an update broke a game on your graphics card, `drip graphics` (or the app) switches to an older version, or turns the layer off so Wine's own Direct3D is used (slower, but needs no Vulkan 1.3). Plain Wine prefixes get it in `system32`; for Steam, Lutris and other launchers that replace these files on every start, it goes next to the game. The old files are backed up.
 - **Run wrapper.** `drip run -- %command%` watches a game launched from Steam, Lutris or Heroic and reports what is missing when the game exits.
+- **Run and watch.** Press **Run and watch** after a scan (or use `drip launch game.exe`): DRIP starts the program with its own prefix and Wine, and when it closes shows what was missing, which error dialogs appeared and which file it crashed in (graphics layer, .NET, video, sound, a mod, the game itself …), with what to try next.
 - **The right Wine.** DRIP always installs with the Wine or Proton that created the prefix. It reads that from:
   - Proton `config_info` (Steam and umu)
   - Bottles
@@ -129,8 +131,8 @@ The other pages:
 - **Prefix health:** pick a prefix (or one DRIP has seen programs run in) and check it as a whole. Repair the items you select, back up the whole prefix, or copy a report for a bug report.
 - **Running:** Windows programs that are running right now, each scanned automatically.
 - **Backups:** registry and whole-prefix backups, which you can restore here.
-- **Last run:** the report from the last `drip run`.
-- **Settings:** backup folder, how many backups to keep, download cache, automatic scanning, dark theme.
+- **Last run:** the report from the last program started with **Run and watch** or `drip run`.
+- **Settings:** backup folder, how many backups to keep, download cache, automatic scanning, update notice, dark theme.
 
 The terminal button in the top bar shows the installer output exactly as it is printed.
 
@@ -144,6 +146,7 @@ The app is available in English, Turkish and Russian. It follows your system lan
 | `drip scan game.exe` / `drip scan <PID>` | Inspects a program without running it |
 | `drip log steam-123.log` | Turns a Wine/Proton log into a list of missing components (`-` reads stdin) |
 | `drip run -- <command>` | Starts a program, watches its error output and writes a report (`--cpus 4` shows the game fewer CPU cores; Proton builds only) |
+| `drip launch game.exe` | Starts a program with its own prefix and Wine and watches it like `drip run` (`-- <args>` passes arguments; Steam games need `drip run` as launch option) |
 | `drip check ~/pfx` | Checks a whole prefix without a program (`--fix` repairs what it can) |
 | `drip bugreport game.exe` | Prints a Markdown summary for a bug report (`--prefix ~/pfx` for a prefix, `--last` for the last run) |
 | `drip fix game.exe` | Shows what is missing, asks, backs up the registry, installs and checks |
@@ -157,7 +160,7 @@ The app is available in English, Turkish and Russian. It follows your system lan
 
 ### Use with launchers
 
-`drip run` passes the program's error output through unchanged and returns its exit code. By default it sets `WINEDEBUG=fixme-all,+msgbox`, so the text of error dialogs also ends up in the log.
+`drip run` passes the program's error output through and returns its exit code. By default it sets `WINEDEBUG=fixme-all,+msgbox,+loaddll`, so the log also has the text of error dialogs and the list of loaded DLLs (that list is written to the log only, not to the terminal).
 
 | Launcher | Setting |
 |---|---|

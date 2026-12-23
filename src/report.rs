@@ -111,6 +111,9 @@ pub fn render_scan(r: &crate::scan::ScanReport) -> String {
             }
         }
     }
+    for n in &r.notes {
+        let _ = writeln!(out, "\nNote: {n}");
+    }
     if !r.builtin_used.is_empty() {
         let list: Vec<String> = r
             .builtin_used

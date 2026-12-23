@@ -17,9 +17,10 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Kullanıcı WINEDEBUG vermediyse kullanılacak değer: tüm err: mesajları açık,
-/// gürültülü fixme: kapalı, programın açtığı hata pencerelerinin metni (+msgbox) açık.
+/// gürültülü fixme: kapalı, programın açtığı hata pencerelerinin metni (+msgbox) ve yüklenen DLL'ler
+/// (+loaddll; çökme adresini dosyaya çevirmek için, crash.rs) açık.
 /// Proton WINEDEBUG'ı yalnızca boşsa "-all" yapar; bizim değerimiz bunu engeller.
-pub const DEFAULT_WINEDEBUG: &str = "fixme-all,+msgbox";
+pub const DEFAULT_WINEDEBUG: &str = "fixme-all,+msgbox,+loaddll";
 
 /// Ana süreç bittikten sonra stderr'i tutan başka yazıcılar (wineserver, oyunun
 /// başlattığı alt süreçler) için en fazla bu kadar sessizlik beklenir.
@@ -32,6 +33,34 @@ pub struct RunOptions {
     pub echo: bool,
     /// Programa yalnızca bu kadar işlemci göster (WINE_CPU_TOPOLOGY; yalnız Proton tabanlı Wine'lar tanır)
     pub cpus: Option<u32>,
+    /// `drip launch`: program ve prefix biliniyor (ortamdan tahmin edilmez)
+    pub launch: Option<LaunchInfo>,
+}
+
+#[derive(Default)]
+pub struct LaunchInfo {
+    pub env: Vec<(String, OsString)>,
+    pub cwd: PathBuf,
+    pub exe: PathBuf,
+    pub prefix: PathBuf,
+    /// Kullanıcının/taramanın bildiği wine (sonraki kurulum aynısıyla yapılsın)
+    pub wine: Option<PathBuf>,
+}
+
+/// Komuttaki .exe'nin Linux yolu (varsa) — `drip run -- wine game.exe`, Steam %command%
+fn exe_in_command(cmd: &[OsString]) -> Option<PathBuf> {
+    let p = cmd.iter().rev().map(PathBuf::from).find(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe")))?;
+    fs::canonicalize(p).ok()
+}
+
+/// Logu çözümler ve program biliniyorsa bellek teşhisini ona göre yazar (GUI ve `fix --last` ile ortak).
+pub fn analyze_log(log: &Path, exe: Option<&Path>) -> Result<Report> {
+    let f = File::open(log).with_context(|| format!("could not open log: {}", log.display()))?;
+    let mut rep = log::analyze(BufReader::new(f))?;
+    if let Some(info) = exe.and_then(|e| crate::pe::read(e).ok()) {
+        rep.explain_memory(&info);
+    }
+    Ok(rep)
 }
 
 /// WINE_CPU_TOPOLOGY değeri: "<sayı>:<mantıksal işlemci listesi>" (Proton'un wine'ı, dlls/ntdll/unix/system.c)
@@ -113,6 +142,9 @@ pub fn run(
     if let Some(n) = opts.cpus {
         command.env("WINE_CPU_TOPOLOGY", cpu_topology(n));
     }
+    if let Some(l) = &opts.launch {
+        command.envs(l.env.iter().map(|(k, v)| (k, v))).current_dir(&l.cwd);
+    }
     let mut child = command
         .spawn()
         .with_context(|| format!("could not start: {}", cmd[0].to_string_lossy()))?;
@@ -157,10 +189,11 @@ pub fn run(
                 last_activity = Instant::now();
                 line_no += 1;
                 let _ = log_file.write_all(&raw);
-                if opts.echo {
+                let line = String::from_utf8_lossy(&raw);
+                // DLL listesi bizim teşhisimiz için; terminali doldurmasın (logda duruyor)
+                if opts.echo && !line.contains(":loaddll:") {
                     let _ = echo_out.write_all(&raw);
                 }
-                let line = String::from_utf8_lossy(&raw);
                 let (nd, nu, nm, np) = (rep.detections.len(), rep.unknown.len(), rep.messages.len(), rep.problems.len());
                 log::analyze_line(&mut rep, line_no, &line);
                 rep.lines_read = line_no;
@@ -199,7 +232,13 @@ pub fn run(
         None => child.wait()?,
     };
     let exit_code = exit_code_of(status);
-    let prefix = prefix_from_env();
+    let (prefix, exe) = match &opts.launch {
+        Some(l) => (Some(l.prefix.clone()), Some(l.exe.clone())),
+        None => (prefix_from_env(), exe_in_command(cmd)),
+    };
+    if let Some(info) = exe.as_deref().and_then(|e| crate::pe::read(e).ok()) {
+        rep.explain_memory(&info);
+    }
 
     let mut text = String::new();
     text.push_str(&format!(
@@ -215,13 +254,16 @@ pub fn run(
     fs::write(&report_path, &text)
         .with_context(|| format!("could not write {}", report_path.display()))?;
     // `drip fix --last` buradan okur.
+    let path = |p: Option<&Path>| p.map(|p| p.display().to_string()).unwrap_or_default();
     let _ = fs::write(
         runs.join("son-calistirma"),
         format!(
-            "log={}\nrapor={}\nprefix={}\n",
+            "log={}\nrapor={}\nprefix={}\nexe={}\nwine={}\nexit={exit_code}\n",
             log_path.display(),
             report_path.display(),
-            prefix.as_ref().map(|p| p.display().to_string()).unwrap_or_default()
+            path(prefix.as_deref()),
+            path(exe.as_deref()),
+            path(opts.launch.as_ref().and_then(|l| l.wine.as_deref())),
         ),
     );
 

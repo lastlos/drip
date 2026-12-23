@@ -212,6 +212,24 @@ pub fn check(prefix_is_64: bool) -> Vec<HostIssue> {
     out
 }
 
+/// Dağıtımların bugünkü varsayılanı (Ubuntu 24.04, Fedora 39, Arch); çekirdeğin kendi varsayılanı 65530
+const MAP_COUNT_WANTED: u64 = 1048576;
+
+/// Bazı büyük oyunlar çekirdeğin bellek eşleme sınırına takılıp çöker
+pub fn map_count_issue() -> Option<String> {
+    map_count_text(fs::read_to_string("/proc/sys/vm/max_map_count").ok()?.trim().parse().ok()?)
+}
+
+fn map_count_text(n: u64) -> Option<String> {
+    (n < MAP_COUNT_WANTED).then(|| {
+        format!(
+            "the kernel limit vm.max_map_count is {n}; some large games crash while loading below {MAP_COUNT_WANTED}. \
+             Raise it: sudo sysctl -w vm.max_map_count={MAP_COUNT_WANTED} (to keep it, put \
+             vm.max_map_count={MAP_COUNT_WANTED} in /etc/sysctl.d/99-games.conf)"
+        )
+    })
+}
+
 /// Sistem bilgisi (hata raporu için)
 pub fn kernel() -> String {
     fs::read_to_string("/proc/sys/kernel/osrelease").map(|s| s.trim().to_string()).unwrap_or_default()
@@ -242,6 +260,12 @@ mod tests {
         assert_eq!(parse_os_release("ID=nobara\nID_LIKE=\"rhel centos fedora\"\n").0, Family::Fedora);
         assert_eq!(parse_os_release("ID=\"opensuse-tumbleweed\"\nID_LIKE=\"opensuse suse\"\n").0, Family::Suse);
         assert_eq!(parse_os_release("ID=gentoo\n").0, Family::Other);
+    }
+
+    #[test]
+    fn map_count() {
+        assert!(map_count_text(65530).unwrap().contains("65530"));
+        assert!(map_count_text(1048576).is_none() && map_count_text(2147483642).is_none());
     }
 
     #[test]

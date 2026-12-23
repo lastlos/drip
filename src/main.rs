@@ -196,6 +196,30 @@ enum Command {
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         command: Vec<OsString>,
     },
+    /// Start a program with its own prefix and Wine, watch it like `run` and report what went wrong.
+    /// Steam games: use `run` as the launch option instead
+    Launch {
+        /// Path to the program (.exe)
+        target: String,
+        /// Wine prefix (found automatically if possible)
+        #[arg(short, long)]
+        prefix: Option<PathBuf>,
+        /// Wine binary to start it with (default: the one the prefix runs with)
+        #[arg(long)]
+        wine: Option<PathBuf>,
+        /// Do not pass the program's stderr through (show findings only)
+        #[arg(short, long)]
+        quiet: bool,
+        /// Show the program only this many CPU cores (Proton / GE-Proton Wine only)
+        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..=256))]
+        cpus: Option<u32>,
+        /// Start without asking, even if a newer Wine will update the prefix
+        #[arg(short, long)]
+        yes: bool,
+        /// Arguments for the program
+        #[arg(last = true)]
+        args: Vec<OsString>,
+    },
 }
 
 fn main() -> anyhow::Result<()> {
@@ -259,7 +283,11 @@ fn main() -> anyhow::Result<()> {
         Command::Restore { name, prefix, list, yes } => cmd_restore(name, prefix, list, yes)?,
         Command::Config { key, value } => cmd_config(key, value)?,
         Command::Run { quiet, cpus, command } => {
-            let code = cmd_run(command, quiet, cpus)?;
+            let code = cmd_run(command, quiet, cpus, None)?;
+            std::process::exit(code);
+        }
+        Command::Launch { target, prefix, wine, quiet, cpus, yes, args } => {
+            let code = cmd_launch(&target, prefix, wine, quiet, cpus, yes, args)?;
             std::process::exit(code);
         }
     }
@@ -532,14 +560,39 @@ fn notify(summary: &str, body: &str) {
     let _ = std::process::Command::new("notify-send").args(["--app-name=DRIP", summary, body]).spawn();
 }
 
-fn cmd_run(command: Vec<OsString>, quiet: bool, cpus: Option<u32>) -> anyhow::Result<i32> {
+/// Programı prefix'inin kendi wine'ıyla başlatıp izler.
+fn cmd_launch(target: &str, prefix: Option<PathBuf>, wine: Option<PathBuf>, quiet: bool, cpus: Option<u32>, yes: bool, args: Vec<OsString>) -> anyhow::Result<i32> {
+    if target.parse::<u32>().is_ok() {
+        anyhow::bail!("give the program's .exe, not a PID");
+    }
+    let mut t = drip::target::resolve(target, prefix)?;
+    if let Some(n) = &t.note {
+        eprintln!("[drip] {n}");
+    }
+    t.wine = wine.or(t.wine);
+    let l = drip::launch::plan(&t, &args)?;
+    if let Some(n) = &l.note {
+        eprintln!("[drip] note: {n}");
+    }
+    if let Some(w) = &l.warning {
+        eprintln!("[drip] WARNING: {w}");
+        if !yes && !confirm("Start it anyway?")? {
+            eprintln!("Cancelled, nothing was started.");
+            return Ok(1);
+        }
+    }
+    let info = runner::LaunchInfo { env: l.env, cwd: l.cwd, exe: t.exe, prefix: t.prefix, wine: t.wine };
+    cmd_run(l.command, quiet, cpus, Some(info))
+}
+
+fn cmd_run(command: Vec<OsString>, quiet: bool, cpus: Option<u32>, launch: Option<runner::LaunchInfo>) -> anyhow::Result<i32> {
     if let Some(n) = cpus {
         eprintln!(
             "[drip] showing the program {n} CPU core(s) (WINE_CPU_TOPOLOGY={}); only Proton / GE-Proton Wine builds read this",
             runner::cpu_topology(n)
         );
     }
-    let opts = RunOptions { echo: !quiet, cpus };
+    let opts = RunOptions { echo: !quiet, cpus, launch };
     let outcome = runner::run(&command, &opts, |f| {
         let msg = match f {
             NewFinding::Component(c, e) => {
@@ -650,6 +703,10 @@ fn cmd_fix(a: FixArgs) -> anyhow::Result<bool> {
         logs.push(PathBuf::from(log));
         if prefix_path.is_none() {
             prefix_path = kv.get("prefix").filter(|s| !s.is_empty()).map(PathBuf::from);
+            proc_wine = kv.get("wine").map(PathBuf::from).filter(|w| w.is_file());
+        }
+        if fix_exe.is_none() {
+            fix_exe = kv.get("exe").map(PathBuf::from).filter(|e| e.is_file());
         }
     }
     for l in &logs {
@@ -795,8 +852,7 @@ fn cmd_bugreport(target: Option<String>, prefix: Option<PathBuf>, last: bool) ->
         let pfx = prefix
             .or_else(|| kv.get("prefix").filter(|s| !s.is_empty()).map(PathBuf::from))
             .context("the last run has no prefix; pass --prefix")?;
-        let file = std::fs::File::open(&log).with_context(|| format!("could not open {}", log.display()))?;
-        let rep = drip::log::analyze(std::io::BufReader::new(file))?;
+        let rep = runner::analyze_log(&log, kv.get("exe").map(std::path::Path::new))?;
         print!("{}", markdown(&Subject::Log { report: &rep, log: Some(&log) }, &pfx, None));
         return Ok(());
     }

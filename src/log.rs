@@ -13,6 +13,7 @@
 //!   ShellExecuteEx failed: Bad EXE format for …  (64-bit exe + 32-bit prefix; yalnız İngilizce yerel ayarda)
 //!   err:winediag:… Wine'ın sistemde eksik gördüğü parçalar (GStreamer, ntlm_auth, GnuTLS, Vulkan …; host.rs)
 //!   wine: Unhandled illegal instruction  (işlemcide olmayan komut; cpu.rs)
+//!   wine: Unhandled page fault on read access to …  at address …  (+loaddll modülleriyle; crash.rs)
 //!   err:virtual:… out of memory for allocation  (32-bit programın adres alanı doldu)
 
 use crate::rules::{self, Component};
@@ -59,6 +60,10 @@ pub struct Report {
     pub problems: Vec<Evidence>,
     /// DXVK / vkd3d-proton satırlarının birikimi (bir kartın atlanması tek başına sorun değildir)
     pub gfx: crate::gfx::GfxLog,
+    /// Yüklenen DLL'ler (+loaddll); çökme adresini dosyaya çevirmek için (crash.rs)
+    pub modules: Vec<crate::crash::Module>,
+    /// Adres alanı doldu (32-bit program → LAA açıklaması, `explain_memory`)
+    pub out_of_memory: bool,
     pub lines_read: usize,
 }
 
@@ -82,6 +87,23 @@ impl Report {
     fn add_problem(&mut self, ev: Evidence) {
         if !self.problems.iter().any(|e| e.symptom == ev.symptom) {
             self.problems.push(ev);
+        }
+    }
+
+    /// Program biliniyorsa genel "bellek bitti" uyarısını ona göre netleştirir (exe'ye dokunulmaz, yalnız teşhis).
+    pub fn explain_memory(&mut self, exe: &crate::pe::PeInfo) {
+        if !self.out_of_memory || exe.is_64 {
+            return;
+        }
+        let text = if exe.large_address_aware {
+            "this 32-bit program used up its 4 GB of address space; no Wine setting gives it more. Lower the texture \
+             quality or remove mods"
+        } else {
+            "this 32-bit program used up its address space: it is not marked Large Address Aware, so plain Wine gives it \
+             only 2 GB. Run it with Proton/GE-Proton, which gives such programs 4 GB, or use a 64-bit version if there is one"
+        };
+        if let Some(e) = self.problems.iter_mut().find(|e| e.line.contains("out of memory for")) {
+            e.symptom = Symptom::Problem { text: text.into() };
         }
     }
 
@@ -276,7 +298,7 @@ fn winediag(line: &str) -> Option<String> {
         "this is a 16-bit Windows program; it needs 16-bit LDT support in the kernel (sudo sysctl -w abi.ldt16=1); \
          some kernels are built without it"
             .to_string()
-    } else if has("out of memory for allocation") {
+    } else if has("out of memory for ") && has(":virtual:") {
         "the program ran out of memory address space. If it is a 32-bit program: Proton/GE-Proton give 32-bit \
          programs 4 GB (WINE_LARGE_ADDRESS_AWARE=1, on by default there); plain Wine gives 4 GB only to programs marked \
          Large Address Aware, others get 2 GB"
@@ -287,6 +309,9 @@ fn winediag(line: &str) -> Option<String> {
 }
 
 pub fn analyze_line(report: &mut Report, line_no: usize, line: &str) {
+    if crate::crash::feed(&mut report.modules, line) {
+        return;
+    }
     let ev = |symptom| Evidence { line_no, line: line.trim_end().to_string(), symptom };
 
     if let Some(c) = RE_MISSING.captures(line) {
@@ -367,11 +392,17 @@ pub fn analyze_line(report: &mut Report, line_no: usize, line: &str) {
         return;
     }
     if let Some(text) = winediag(line) {
+        report.out_of_memory |= line.contains("out of memory for ");
         report.add_problem(ev(Symptom::Problem { text }));
         return;
     }
     if RE_ILLEGAL.is_match(line) {
         report.add_problem(ev(Symptom::Problem { text: crate::cpu::illegal_instruction_text(None) }));
+        return;
+    }
+    if let Some(c) = crate::crash::parse(line) {
+        let text = crate::crash::explain(&c, &report.modules);
+        report.add_problem(ev(Symptom::Problem { text }));
         return;
     }
     if report.gfx.feed(line) {
@@ -601,6 +632,15 @@ mod tests {
         let ids: Vec<_> = r.detections.iter().map(|d| d.component.id).collect();
         assert_eq!(ids, ["dxvk-conf"]);
         assert_eq!(r.detections[0].evidence.len(), 2);
+        // Bellek: genel açıklama, program bilinince netleşir
+        let mut r = run("0024:err:virtual:allocate_virtual_memory out of memory for allocation, base (nil) size 10000000\n");
+        assert!(r.out_of_memory && r.problems.len() == 1);
+        let mut pe = crate::pe::PeInfo { is_64: false, ..Default::default() };
+        r.explain_memory(&pe);
+        assert!(matches!(&r.problems[0].symptom, Symptom::Problem { text } if text.contains("only 2 GB")));
+        pe.large_address_aware = true;
+        r.explain_memory(&pe);
+        assert!(matches!(&r.problems[0].symptom, Symptom::Problem { text } if text.contains("4 GB of address space")));
         // Sorunsuz DXVK logu ve sıradan pencereler yanlış alarm vermez
         let r = run(concat!(
             "info:  DXVK: v2.1-5-g08118131\n",

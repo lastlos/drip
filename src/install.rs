@@ -589,6 +589,8 @@ pub fn verify(component: &Component, prefix: &Prefix) -> Option<bool> {
             _ => false,
         }),
         "wine-mono" => Some(prefix.mono_installed()),
+        "corefonts" => Some(crate::fonts::has_arial(&crate::fonts::in_prefix(prefix))),
+        "cjkfonts" => Some(crate::fonts::has_cjk(&crate::fonts::in_prefix(prefix))),
         // Ayar onarımları / DXVK: "kurulu" kavramı yok, adım bazında doğrulanır (verify_step)
         "dll-overrides" | "winver" | "dxvk" | "vkd3d-proton" | "dxvk-conf" => None,
         "edgeupdate-off" => Some(!prefix.edgeupdate_service_enabled()),
@@ -659,7 +661,7 @@ fn md5_of(p: &Path) -> Option<String> {
     String::from_utf8_lossy(&out.stdout).split_whitespace().next().map(str::to_string)
 }
 
-fn which(name: &str) -> Option<PathBuf> {
+pub fn which(name: &str) -> Option<PathBuf> {
     std::env::var_os("PATH")?
         .to_string_lossy()
         .split(':')
@@ -708,7 +710,7 @@ fn wine_env(c: &mut Command, wine: &Path) {
 /// wine ile aynı kurulumdaki wineserver. Ubuntu'da /usr/lib/wine/wineserver bir shell betiği
 /// (wineserver64/32'yi seçer); winetricks onun mimarisini anlayamayıp durur ("Unknown file arch") →
 /// önce gerçek ikililer, betik en son.
-fn wineserver_for(wine: &Path) -> Option<PathBuf> {
+pub fn wineserver_for(wine: &Path) -> Option<PathBuf> {
     let dir = wine.parent()?;
     let is_elf = |p: &Path| fs::File::open(p).and_then(|mut f| {
         let mut b = [0u8; 4];

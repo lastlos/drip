@@ -51,6 +51,8 @@ pub struct ScanReport {
     /// Program Direct3D 8–11 kullanıyor (DXVK'nin alanı) / Direct3D 12 kullanıyor (vkd3d-proton'un alanı)
     pub uses_d3d: bool,
     pub uses_d3d12: bool,
+    /// Bulgu sayılmayan bilgi (ör. 32-bit bellek sınırı)
+    pub notes: Vec<String>,
 }
 
 impl ScanReport {
@@ -194,6 +196,7 @@ pub fn scan_with(exe: &Path, prefix: &Prefix, wine: Option<&Path>) -> Result<Sca
         override_fixes: BTreeMap::new(),
         uses_d3d: false,
         uses_d3d12: false,
+        notes: Vec::new(),
     };
     if is_64 && !prefix.is_64bit() {
         rep.push_problem(
@@ -557,6 +560,14 @@ pub fn scan_with(exe: &Path, prefix: &Prefix, wine: Option<&Path>) -> Result<Sca
             }
             _ => {}
         }
+    }
+    // Eski oyunların çoğu böyle ve sorunsuz çalışır → bulgu değil, yalnızca not. Proton zaten 4 GB verir.
+    if rep.uses_d3d && !is_64 && !exe_info.large_address_aware && !env_overrides {
+        rep.notes.push(
+            "32-bit program without the Large Address Aware flag: plain Wine gives it 2 GB of memory. If it crashes after \
+             a while or with big mods, run it with Proton/GE-Proton (4 GB)"
+                .into(),
+        );
     }
     if rep.uses_d3d || rep.uses_d3d12 {
         for issue in crate::gfx::hardware_issues(exe, is_64) {

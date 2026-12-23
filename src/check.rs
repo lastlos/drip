@@ -4,7 +4,7 @@
 //! Kontroller: kuracak Wine prefix'ten eski mi, Wine Gecko / Wine Mono, DLL override'ları (gölgelenmiş gerçek DLL'ler,
 //! gerçek kopyası olmayan yalnız-native override'lar), EdgeUpdate servisleri, yarım WebView2, prefix'teki DXVK /
 //! vkd3d-proton ↔ ekran kartı, boş disk alanı, Linux tarafındaki kütüphaneler (Steam/Proton prefix'lerinde atlanır:
-//! Proton kendi çalışma ortamını getirir).
+//! Proton kendi çalışma ortamını getirir), vm.max_map_count, yazı tipleri.
 
 use crate::gfx::{self, Layer};
 use crate::install::{self, Runner, WineAge};
@@ -204,6 +204,18 @@ pub fn check(prefix_path: &Path, runner: Option<&Runner>) -> Result<HealthReport
     if !steam {
         for issue in crate::host::check(r.is_64) {
             r.problem(Certainty::Likely, issue.text);
+        }
+    }
+
+    // Çekirdek sınırı Proton'u da etkiler
+    if let Some(text) = crate::host::map_count_issue() {
+        r.problem(Certainty::Likely, text);
+    }
+
+    // 9. Yazı tipleri (Proton Arial yerine geçen fontları kendi getirir)
+    if !launcher {
+        for (id, reason) in crate::fonts::check(&prefix) {
+            r.push(id, Certainty::Likely, reason);
         }
     }
 

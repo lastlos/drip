@@ -19,7 +19,7 @@ pub struct ImportedDll {
     pub delay: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct PeInfo {
     pub is_64: bool,
     pub is_dll: bool,

@@ -98,6 +98,8 @@ pub static COMPONENTS: &[Component] = &[
     wt!("msflxgrd", "VB6 FlexGrid (msflxgrd.ocx)"),
     wt!("mshflxgd", "VB6 Hierarchical FlexGrid (mshflxgd.ocx)"),
     wt!("msmask", "VB6 masked edit (msmask32.ocx)"),
+    wt!("corefonts", "Microsoft core fonts (Arial, Times New Roman …)"),
+    wt!("cjkfonts", "Chinese, Japanese and Korean fonts"),
     Component { id: "wine-mono", name: "Wine Mono (.NET)", installer: Installer::Custom },
     Component { id: "wine-gecko", name: "Wine Gecko (HTML engine)", installer: Installer::Custom },
     Component { id: "webview2", name: "Microsoft Edge WebView2", installer: Installer::Custom },

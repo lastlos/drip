@@ -35,7 +35,9 @@ DRIP eksik olanı bulur. Programı çalıştırmadan dosyalarını okur ya da ç
   - ekran kartını reddeden oyun: DRIP başka bir üretici bildiren ya da PRIME dizüstünde doğru kartı seçen bir `dxvk.conf` yazar
 - **Prefix sağlığı.** `drip check` (ya da uygulamada **Prefix health**) program seçmeden bütün bir prefix'i inceler: prefix'ten eski Wine, eksik Wine Mono/Gecko, bozuk override'lar, Wine'ın kapanmasını engelleyen EdgeUpdate servisi, bozuk WebView2, az disk alanı ve prefix'in ihtiyaç duyduğu Linux kütüphaneleri. Bir kurucu bir DLL'i daha eski sürümüyle değiştirirse DRIP yenisini geri koyar.
 - **Hata bildirimi.** `drip bugreport` (ya da uygulamada **Copy report**) sistemin, ekran kartı sürücüsünün, Wine'ın ve bulguların Markdown özetini çıkarır; ev dizini yolları gizlenir.
+- **Yeni sürüm bildirimi.** Uygulama günde bir kez GitHub'a yeni sürüm çıkıp çıkmadığını sorar ve haber verir. Kendiliğinden bir şey kurmaz, senin hakkında bilgi göndermez; Ayarlar'dan kapatılabilir.
 - **Çalıştırma sarmalayıcısı.** `drip run -- %command%`, Steam, Lutris ya da Heroic'ten açılan oyunu izler ve oyun kapanınca neyin eksik olduğunu bildirir.
+- **Çalıştır ve izle.** Taramadan sonra **Çalıştır ve izle**'ye bas (ya da `drip launch oyun.exe`): DRIP programı kendi prefix'i ve Wine'ıyla başlatır; kapanınca neyin eksik olduğunu, hangi hata pencerelerinin çıktığını ve hangi dosyada çöktüğünü (grafik katmanı, .NET, video, ses, bir mod, oyunun kendisi …) ne deneyebileceğinle birlikte gösterir.
 - **Doğru Wine.** Kurulum her zaman prefix'i oluşturan Wine/Proton ile yapılır. DRIP bunu şuralardan okur:
   - Proton `config_info` (Steam ve umu)
   - Bottles
@@ -119,7 +121,7 @@ Diğer sayfalar:
 - **Prefix health:** bir prefix seç (ya da DRIP'in içinde program çalışırken gördüklerinden birini) ve bütün olarak denetle. Seçtiğin öğeleri onar, bütün prefix'i yedekle ya da hata bildirimi için rapor kopyala.
 - **Running:** şu anda çalışan Windows programları, her biri otomatik taranır.
 - **Backups:** registry ve tüm prefix yedekleri; buradan geri yüklenebilir.
-- **Last run:** son `drip run` raporu.
+- **Last run:** **Çalıştır ve izle** ya da `drip run` ile açılan son programın raporu.
 - **Settings:** yedek klasörü, saklanacak yedek sayısı, indirme önbelleği, otomatik tarama, koyu tema.
 
 Üst çubuktaki terminal düğmesi, kurulumun çıktısını olduğu gibi gösterir.
@@ -134,6 +136,7 @@ Arayüz İngilizce, Türkçe ve Rusça. Sistem dilini izler; **Settings → Lang
 | `drip scan oyun.exe` / `drip scan <PID>` | Programı çalıştırmadan inceler |
 | `drip log steam-123.log` | Wine/Proton logunu eksik bileşen listesine çevirir (`-` stdin'den okur) |
 | `drip run -- <komut>` | Programı başlatır, hata çıktısını izler, rapor yazar (`--cpus 4` oyuna daha az çekirdek gösterir; yalnızca Proton) |
+| `drip launch oyun.exe` | Programı kendi prefix'i ve Wine'ıyla başlatır, `drip run` gibi izler (`-- <argümanlar>` programa geçer; Steam oyunlarında başlatma seçeneği olarak `drip run` gerekir) |
 | `drip check ~/pfx` | Bütün prefix'i programsız denetler (`--fix` düzeltebildiğini düzeltir) |
 | `drip bugreport oyun.exe` | Hata bildirimi için Markdown özet yazar (`--prefix ~/pfx` prefix için, `--last` son çalıştırma için) |
 | `drip fix oyun.exe` | Eksikleri gösterir, onay alır, registry'yi yedekler, kurar ve doğrular |
@@ -145,7 +148,7 @@ Arayüz İngilizce, Türkçe ve Rusça. Sistem dilini izler; **Settings → Lang
 
 ### Başlatıcılarla kullanım
 
-`drip run`, programın hata çıktısını değiştirmeden geçirir ve çıkış kodunu aynen döndürür. Varsayılan olarak `WINEDEBUG=fixme-all,+msgbox` ayarlar; böylece hata pencerelerinin metni de loga düşer.
+`drip run`, programın hata çıktısını geçirir ve çıkış kodunu aynen döndürür. Varsayılan olarak `WINEDEBUG=fixme-all,+msgbox,+loaddll` ayarlar; böylece hata pencerelerinin metni ve yüklenen DLL'lerin listesi de loga düşer (liste yalnızca loga yazılır, terminale değil).
 
 | Başlatıcı | Ayar |
 |---|---|

@@ -9,6 +9,7 @@
 //!   DEPFINDER_GUI_TAB=running|scan|last|backups|settings
 //!   DEPFINDER_GUI_TARGET=<exe|pid>  açılışta tarar (Scan sayfası)
 //!   DEPFINDER_GUI_PREFIX=<prefix>   tarama için prefix
+//!   DEPFINDER_GUI_AUTO=run|live     tarama bitince "Run and watch"a bas (live: görüntü program çalışırken)
 //!   DEPFINDER_GUI_AUTO=plan|install tarama bitince "Install"a bas (install: onayla da)
 //!   DEPFINDER_GUI_THEME=light|dark   ayardaki temayı geçersiz kılar
 //!   DEPFINDER_GUI_LANG=en|tr|ru      ayardaki dili geçersiz kılar
@@ -424,6 +425,9 @@ enum Stage {
     Results,
     Installing,
     Done,
+    /// "Run and watch": program çalışıyor / kapandı, raporu
+    Running,
+    Report,
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -455,6 +459,16 @@ struct ScanView {
     report_md: String,
 }
 
+/// "Run and watch" sonucu
+struct RunView {
+    report: drip::log::Report,
+    target: target::Target,
+    exit: String,
+    /// (bileşen, seçili, zaten kurulu)
+    comps: Vec<(&'static drip::rules::Component, bool, bool)>,
+    report_md: String,
+}
+
 struct GfxRow {
     layer: drip::gfx::Layer,
     /// Programın kullandığı sürüm: None = kullanılmıyor (Wine'ın kendisi), Some(None) = var ama sürüm bilinmiyor
@@ -477,6 +491,8 @@ enum Msg {
     Plan(Result<PlanText, String>),
     Health(Result<Box<HealthView>, String>),
     Copy(String),
+    RunReport(Result<Box<RunView>, String>),
+    Update(Result<Option<String>, String>),
     Log(String),
     JobDone { ok: bool },
 }
@@ -487,6 +503,10 @@ enum Confirm {
     Install { args: Vec<String>, plan: Option<Result<PlanText, String>>, busy: Vec<String>, full: bool },
     Restore { name: String, prefix: PathBuf, full: bool },
     FixLast,
+    /// Daha yeni bir Wine prefix'i güncelleyecek: başlatmadan önce sor
+    Launch { target: target::Target, warning: String },
+    /// Steam oyunu: buradan başlatılamaz, başlatma seçeneğini göster
+    SteamOption,
 }
 
 #[derive(Clone)]
@@ -546,9 +566,22 @@ struct App {
     /// "Copied" geri bildirimi
     copied_at: Option<Instant>,
 
+    run_view: Option<Box<RunView>>,
+    run_target: Option<target::Target>,
+    run_error: Option<String>,
+    run_started: Option<Instant>,
+    /// rapor hazırlanıyor
+    run_loading: bool,
+    /// yeni DRIP sürümü (numara) ve elle denetimin sonucu
+    update: Option<String>,
+    update_checking: bool,
+    update_msg: Option<Result<String, String>>,
+
     screenshot: Option<PathBuf>,
     frames: u32,
     auto_click: Option<String>,
+    /// test: ekran görüntüsü program çalışırken alınsın
+    live_shot: bool,
     logo_light: egui::TextureHandle,
     logo_dark: egui::TextureHandle,
 }
@@ -604,9 +637,18 @@ impl App {
             health_after_job: false,
             known_prefixes: Vec::new(),
             copied_at: None,
+            run_view: None,
+            run_target: None,
+            run_error: None,
+            run_started: None,
+            run_loading: false,
+            update: None,
+            update_checking: false,
+            update_msg: None,
             screenshot: std::env::var_os("DEPFINDER_GUI_SCREENSHOT").map(PathBuf::from),
             frames: 0,
             auto_click: std::env::var("DEPFINDER_GUI_AUTO").ok(),
+            live_shot: false,
             logo_light: load_png(ctx, "logo-light", include_bytes!("../../../assets/drip-wordmark.png")),
             logo_dark: load_png(ctx, "logo-dark", include_bytes!("../../../assets/drip-wordmark-dark.png")),
         };
@@ -634,6 +676,9 @@ impl App {
         }
         app.reload_backups();
         app.reload_last_run();
+        if app.settings_saved.check_updates {
+            app.check_update(false);
+        }
         app
     }
 
@@ -711,18 +756,123 @@ impl App {
     }
 
     /// Son çalıştırmanın raporu: logu yeniden çözümler (iş parçacığında; wine --version da çağrılır)
-    fn copy_last_run_report(&self, log: PathBuf, prefix: PathBuf) {
+    fn copy_last_run_report(&self, log: PathBuf, prefix: PathBuf, exe: Option<PathBuf>) {
         let tx = self.tx.clone();
         let ctx = self.ctx.clone();
         std::thread::spawn(move || {
-            let text = match std::fs::File::open(&log).map(BufReader::new).map(drip::log::analyze) {
-                Ok(Ok(rep)) => drip::bugreport::markdown(&drip::bugreport::Subject::Log { report: &rep, log: Some(&log) }, &prefix, None),
-                Ok(Err(e)) => format!("could not read {}: {e:#}", log.display()),
-                Err(e) => format!("could not open {}: {e}", log.display()),
+            let text = match runner::analyze_log(&log, exe.as_deref()) {
+                Ok(rep) => drip::bugreport::markdown(&drip::bugreport::Subject::Log { report: &rep, log: Some(&log) }, &prefix, None),
+                Err(e) => format!("{e:#}"),
             };
             let _ = tx.send(Msg::Copy(text));
             ctx.request_repaint();
         });
+    }
+
+    /// Yeni DRIP sürümü var mı (GitHub; günde en çok bir kez, `force`: elle)
+    fn check_update(&mut self, force: bool) {
+        self.update_checking = force;
+        self.update_msg = None;
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(Msg::Update(drip::update::check(force).map_err(|e| format!("{e:#}"))));
+            ctx.request_repaint();
+        });
+    }
+
+    /// Taranan programı kendi prefix'i ve wine'ıyla başlatır; engel ya da uyarı varsa önce onu gösterir.
+    fn ask_run(&mut self, target: target::Target) {
+        self.run_error = None;
+        if install::steam_appid_of(&target.prefix).is_some() {
+            self.confirm = Some(Confirm::SteamOption);
+            return;
+        }
+        match drip::launch::plan(&target, &[]) {
+            Err(e) => self.run_error = Some(format!("{e:#}")),
+            Ok(l) => match l.warning {
+                Some(warning) => self.confirm = Some(Confirm::Launch { target, warning }),
+                None => self.start_run(target),
+            },
+        }
+    }
+
+    fn start_run(&mut self, target: target::Target) {
+        let mut args = vec!["launch".to_string(), "--quiet".into(), "--yes".into(), "--prefix".into(), target.prefix.display().to_string()];
+        if let Some(w) = &target.wine {
+            args.push("--wine".into());
+            args.push(w.display().to_string());
+        }
+        args.push(target.exe.display().to_string());
+        self.run_target = Some(target);
+        self.run_view = None;
+        self.run_error = None;
+        self.run_started = Some(Instant::now());
+        self.rescan_after_job = None;
+        self.stage = Stage::Running;
+        self.run_cli("Watching", args);
+    }
+
+    /// Program kapandı: logu çözümle (iş parçacığında). Log yenilenmediyse program hiç başlamamıştır.
+    fn load_run_report(&mut self) {
+        let old_log = self.last_run.as_ref().and_then(|(kv, _)| kv.get("log").cloned());
+        self.reload_last_run();
+        let Some(target) = self.run_target.clone() else { return };
+        let kv = self.last_run.as_ref().map(|(kv, _)| kv.clone()).unwrap_or_default();
+        let log = kv.get("log").cloned().filter(|l| !l.is_empty() && Some(l) != old_log.as_ref());
+        let Some(log) = log.map(PathBuf::from) else {
+            let last = self.job_log.iter().rev().find(|l| !l.trim().is_empty()).cloned().unwrap_or_default();
+            self.run_error = Some(last);
+            self.stage = Stage::Results;
+            return;
+        };
+        self.run_loading = true;
+        let exit = kv.get("exit").cloned().unwrap_or_default();
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let res = runner::analyze_log(&log, Some(&target.exe)).map_err(|e| format!("{e:#}")).map(|report| {
+                let pfx = Prefix::new(&target.prefix);
+                let comps = report
+                    .detections
+                    .iter()
+                    .map(|d| {
+                        let there = install::verify(d.component, &pfx) == Some(true);
+                        (d.component, !there, there)
+                    })
+                    .collect();
+                let subject = drip::bugreport::Subject::Log { report: &report, log: Some(&log) };
+                let report_md = drip::bugreport::markdown(&subject, &target.prefix, target.wine.as_deref());
+                Box::new(RunView { report, target, exit, comps, report_md })
+            });
+            let _ = tx.send(Msg::RunReport(res));
+            ctx.request_repaint();
+        });
+    }
+
+    /// Seçilen bileşenler için kurulum planı penceresini açar (tarama ve çalıştırma sonucu ortak).
+    fn ask_install(&mut self, comps: Vec<&'static drip::rules::Component>, target: &target::Target) {
+        let ids: Vec<&'static str> = comps.iter().map(|c| c.id).collect();
+        let mut args = vec!["fix".to_string()];
+        for id in &ids {
+            args.push("--component".into());
+            args.push((*id).into());
+        }
+        args.push("--prefix".into());
+        args.push(target.prefix.display().to_string());
+        // Windows sürümü ve DXVK onarımı programa özeldir
+        args.push("--exe".into());
+        args.push(target.exe.display().to_string());
+        if let Some(w) = &target.wine {
+            args.push("--wine".into());
+            args.push(w.display().to_string());
+        }
+        args.push("--yes".into());
+        let busy = busy_in_prefix(&self.procs, &target.prefix);
+        self.rescan_after_job = Some((self.exe_input.clone(), Some(target.prefix.clone())));
+        self.install_names = comps.iter().map(|c| c.name.to_string()).collect();
+        self.confirm = Some(Confirm::Install { args, plan: None, busy, full: false });
+        self.compute_plan(ids, target.prefix.clone(), target.wine.clone(), Some(target.exe.clone()));
     }
 
     fn copy_text(&mut self, text: String) {
@@ -864,6 +1014,34 @@ impl App {
                     }
                 }
                 Msg::Copy(text) => self.copy_text(text),
+                Msg::RunReport(res) => {
+                    self.run_loading = false;
+                    match res {
+                        Ok(v) => {
+                            self.run_view = Some(v);
+                            self.view_gen += 1;
+                            self.stage = Stage::Report;
+                        }
+                        Err(e) => {
+                            self.run_error = Some(e);
+                            self.stage = Stage::Results;
+                        }
+                    }
+                }
+                Msg::Update(res) => {
+                    let manual = std::mem::take(&mut self.update_checking);
+                    match res {
+                        Ok(v) => {
+                            if manual && v.is_none() {
+                                self.update_msg = Some(Ok(t("DRIP is up to date.").to_string()));
+                            }
+                            self.update = v;
+                        }
+                        // sessiz denetim: internet yoksa kullanıcıyı rahatsız etme
+                        Err(e) if manual => self.update_msg = Some(Err(e)),
+                        Err(_) => {}
+                    }
+                }
                 Msg::Plan(p) => {
                     if let Some(Confirm::Install { plan, .. }) = &mut self.confirm {
                         *plan = Some(p);
@@ -880,6 +1058,9 @@ impl App {
                     self.job_result = Some(ok);
                     if self.stage == Stage::Installing {
                         self.stage = Stage::Done;
+                    }
+                    if self.stage == Stage::Running {
+                        self.load_run_report();
                     }
                     self.reload_backups();
                     if std::mem::take(&mut self.health_after_job) {
@@ -982,7 +1163,7 @@ impl App {
                 (Page::Running, "Running", Some((running, if issues { p.wine_text } else { p.muted }))),
                 (Page::Backups, "Backups", Some((self.backups.len(), p.muted))),
                 (Page::LastRun, "Last run", None),
-                (Page::Settings, "Settings", None),
+                (Page::Settings, "Settings", self.update.as_ref().map(|_| (1, p.wine_text))),
             ];
             for (page, label, badge) in items {
                 let on = self.page == page;
@@ -1134,6 +1315,8 @@ impl App {
     fn ui_scan(&mut self, ui: &mut egui::Ui) {
         match self.stage {
             Stage::Installing | Stage::Done => self.ui_scan_progress(ui),
+            Stage::Running => self.ui_run_live(ui),
+            Stage::Report if self.run_view.is_some() => self.ui_run_report(ui),
             _ if self.scanning => self.ui_scan_busy(ui),
             Stage::Results if self.view.is_some() => self.ui_scan_results(ui),
             _ => self.ui_scan_pick(ui),
@@ -1188,6 +1371,10 @@ impl App {
                 ui.add_space(18.0);
                 banner(ui, pal().wine_text, icon::X_CIRCLE, "Scan failed", &glyphs(e));
             }
+            if let Some(v) = &self.update {
+                ui.add_space(26.0);
+                update_line(ui, v);
+            }
         });
     }
 
@@ -1218,6 +1405,8 @@ impl App {
         let mut install_clicked = false;
         let mut gfx_switch: Option<(drip::gfx::Layer, String)> = None;
         let mut again = false;
+        let mut run_clicked = false;
+        let run_error = self.run_error.clone();
         let p = pal();
 
         egui::Panel::bottom("scan_actions")
@@ -1227,8 +1416,8 @@ impl App {
             .show(ui, |ui| {
                 column(ui, 820.0, |ui| {
                     ui.horizontal(|ui| {
-                        if !comps.is_empty() {
-                            muted(ui, if job_running { "Another job is running." } else { "The registry is backed up first." });
+                        if job_running {
+                            muted(ui, "Another job is running.");
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if !comps.is_empty() {
@@ -1236,6 +1425,9 @@ impl App {
                                 if primary(ui, n_sel > 0 && !job_running, label).clicked() {
                                     install_clicked = true;
                                 }
+                            }
+                            if secondary(ui, !job_running, "Run and watch").on_hover_text(t("Starts the program with its own prefix and Wine. When it closes, DRIP shows what was missing or why it crashed.")).clicked() {
+                                run_clicked = true;
                             }
                             if secondary(ui, true, "Scan another program").clicked() {
                                 again = true;
@@ -1308,6 +1500,10 @@ impl App {
                     });
                 });
                 ui.add_space(16.0);
+                if let Some(e) = &run_error {
+                    banner(ui, p.wine_text, icon::X_CIRCLE, "Could not start the program", &glyphs(e));
+                    ui.add_space(10.0);
+                }
                 for (c, cert) in &comps {
                     let sel = v.selected.iter_mut().find(|(id, _)| *id == c.id);
                     card(ui, |ui| {
@@ -1367,6 +1563,9 @@ impl App {
                         row(ui, "Inspected", tf("{} PE files", &[&v.report.files_scanned]));
                         for (c, _) in &comps {
                             row(ui, c.name, glyphs(&c.install_hint()));
+                        }
+                        for n in &v.report.notes {
+                            row(ui, "Note", glyphs(n));
                         }
                     });
                 });
@@ -1443,7 +1642,17 @@ impl App {
         if again {
             self.view = None;
             self.scan_error = None;
+            self.run_error = None;
             self.stage = Stage::Pick;
+            return;
+        }
+        if matches!(self.auto_click.as_deref(), Some("run" | "live")) && !job_running {
+            self.live_shot = self.auto_click.take().as_deref() == Some("live");
+            run_clicked = true;
+        }
+        if run_clicked {
+            let target = v.target.clone();
+            self.ask_run(target);
             return;
         }
         if self.auto_click.is_some() && !self.scanning && self.confirm.is_none() && !job_running && self.job_result.is_none() {
@@ -1474,30 +1683,9 @@ impl App {
             self.confirm = Some(Confirm::Install { args, plan: Some(Ok(plan)), busy, full: false });
         }
         if install_clicked {
-            let ids: Vec<&'static str> = v.selected.iter().filter(|(_, on)| *on).map(|(id, _)| *id).collect();
-            let mut args = vec!["fix".to_string()];
-            for id in &ids {
-                args.push("--component".into());
-                args.push((*id).into());
-            }
-            args.push("--prefix".into());
-            args.push(v.target.prefix.display().to_string());
-            // Windows sürümü ve DXVK onarımı programa özeldir
-            args.push("--exe".into());
-            args.push(v.report.exe.display().to_string());
-            if let Some(w) = &v.target.wine {
-                args.push("--wine".into());
-                args.push(w.display().to_string());
-            }
-            args.push("--yes".into());
-            let busy = busy_in_prefix(&self.procs, &v.target.prefix);
-            self.rescan_after_job = Some((self.exe_input.clone(), Some(v.target.prefix.clone())));
-            self.install_names = comps.iter().filter(|(c, _)| ids.contains(&c.id)).map(|(c, _)| c.name.to_string()).collect();
-            let prefix = v.target.prefix.clone();
-            let wine = v.target.wine.clone();
-            let exe = v.report.exe.clone();
-            self.confirm = Some(Confirm::Install { args, plan: None, busy, full: false });
-            self.compute_plan(ids, prefix, wine, Some(exe));
+            let picked = comps.iter().map(|(c, _)| *c).filter(|c| v.selected.iter().any(|(id, on)| *on && *id == c.id)).collect();
+            let target = v.target.clone();
+            self.ask_install(picked, &target);
         }
     }
 
@@ -1568,9 +1756,177 @@ impl App {
         }
     }
 
+    /// Program çalışırken: canlı bulgular. Kapanınca rapor ekranına geçer.
+    fn ui_run_live(&mut self, ui: &mut egui::Ui) {
+        let p = pal();
+        let Some(tg) = self.run_target.clone() else { return };
+        let name = file_label(&tg.exe);
+        let top = (ui.available_height() * 0.16).max(20.0);
+        let mut kill: Vec<u32> = Vec::new();
+        // DRIP'in çalışırken yazdığı bulgular (rapor/log yolları ve kapanış satırları değil)
+        let found: Vec<String> = self
+            .job_log
+            .iter()
+            .filter_map(|l| l.strip_prefix("[drip] "))
+            .take_while(|l| !l.starts_with("program exited"))
+            .map(glyphs)
+            .collect();
+        column(ui, 720.0, |ui| {
+            ui.add_space(top);
+            ui.add(egui::Spinner::new().size(40.0).color(p.wine));
+            ui.add_space(14.0);
+            if self.run_loading {
+                ui.label(RichText::new(t("Reading what happened…")).heading());
+                return;
+            }
+            ui.label(RichText::new(tf("{} is running", &[&name])).heading());
+            ui.add(egui::Label::new(RichText::new(t("Use the program until the problem appears, then close it. The report opens here.")).color(p.muted)).wrap());
+            ui.add_space(14.0);
+            let pids: Vec<u32> = self
+                .procs
+                .iter()
+                .filter(|x| x.prefix.as_deref().map(backup::canonical_prefix) == Some(backup::canonical_prefix(&tg.prefix)))
+                .filter(|x| x.windows_exe.as_deref().and_then(|e| e.rsplit(['\\', '/']).next()).is_some_and(|n| n.eq_ignore_ascii_case(&name)))
+                .map(|x| x.pid)
+                .collect();
+            if secondary(ui, !pids.is_empty(), "Force quit").on_hover_text(t("Ends the program if it hangs; unsaved progress in it is lost.")).clicked() {
+                kill = pids;
+            }
+            ui.add_space(14.0);
+            egui::ScrollArea::vertical().id_salt("run-live").auto_shrink([false, false]).show(ui, |ui| {
+                for l in &found {
+                    card(ui, |ui| {
+                        ui.add(egui::Label::new(RichText::new(l).size(13.5)).wrap());
+                    });
+                    ui.add_space(4.0);
+                }
+            });
+        });
+        if !kill.is_empty() {
+            // yalnızca bu programın süreçleri; wineserver'a dokunulmaz
+            let _ = Command::new("kill").args(kill.iter().map(u32::to_string)).status();
+        }
+    }
+
+    /// Program kapandıktan sonra: neden çöktü, ne eksikti, ne kurulabilir.
+    fn ui_run_report(&mut self, ui: &mut egui::Ui) {
+        let p = pal();
+        let job_running = self.job_running;
+        let copy_label = self.copy_label();
+        let Some(v) = &mut self.run_view else { return };
+        let name = file_label(&v.target.exe);
+        let n_sel = v.comps.iter().filter(|(_, on, _)| *on).count();
+        let (mut install, mut again, mut back, mut copy) = (false, false, false, false);
+        egui::Panel::bottom("run_actions")
+            .frame(egui::Frame::new().fill(p.bg).inner_margin(Margin::symmetric(0, 12)))
+            .show_separator_line(false)
+            .resizable(false)
+            .show(ui, |ui| {
+                column(ui, 820.0, |ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if !v.comps.is_empty() {
+                            let label = if n_sel == 1 { t("Install 1 component").to_string() } else { tf("Install {} components", &[&n_sel]) };
+                            install = primary(ui, n_sel > 0 && !job_running, label).clicked();
+                        }
+                        again = secondary(ui, !job_running, "Run again").clicked();
+                        back = secondary(ui, true, "Back to scan").clicked();
+                        copy = secondary(ui, true, copy_label)
+                            .on_hover_text(t("Copies a summary for a bug report (system, GPU, Wine, findings); home paths are hidden."))
+                            .clicked();
+                    });
+                });
+            });
+        egui::ScrollArea::vertical().id_salt(("run-report", self.view_gen)).auto_shrink([false, false]).show(ui, |ui| {
+            column(ui, 820.0, |ui| {
+                ui.add_space(20.0);
+                let clean = v.report.is_empty();
+                let ok = clean && v.exit == "0";
+                ui.label(glyph(if ok { icon::CHECK_CIRCLE } else { icon::WARNING_CIRCLE }, 64.0, if ok { p.ok } else { p.wine_text }));
+                ui.add_space(6.0);
+                let head = if clean { tf("DRIP saw no problem in {}", &[&name]) } else { tf("What happened in {}", &[&name]) };
+                ui.add(egui::Label::new(RichText::new(head).heading()).wrap());
+                let body = if ok {
+                    t("It closed normally and nothing was missing.").to_string()
+                } else if clean {
+                    tf("It closed with code {}, but nothing it printed explains why.", &[&v.exit])
+                } else {
+                    tf("The program closed with code {}.", &[&v.exit])
+                };
+                ui.add(egui::Label::new(RichText::new(body).color(p.muted)).wrap());
+                ui.add_space(16.0);
+                let entry = |ui: &mut egui::Ui, title: &str, color: Color32, lines: Vec<String>| {
+                    card(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        ui.label(RichText::new(t(title)).size(17.0).family(bold()).color(color));
+                        for l in lines {
+                            ui.add(egui::Label::new(RichText::new(glyphs(&l)).size(13.5).color(p.muted)).wrap());
+                        }
+                    });
+                    ui.add_space(6.0);
+                };
+                let text = |e: &drip::log::Evidence| drip::report::symptom_text(&e.symptom);
+                for e in &v.report.problems {
+                    entry(ui, "Problem", p.ink, vec![text(e)]);
+                }
+                for (c, on, there) in &mut v.comps {
+                    let lines: Vec<String> = v
+                        .report
+                        .detections
+                        .iter()
+                        .filter(|d| d.component.id == c.id)
+                        .flat_map(|d| d.evidence.iter().take(4).map(text))
+                        .collect();
+                    card(ui, |ui| {
+                        ui.horizontal_top(|ui| {
+                            ui.checkbox(on, "");
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 4.0;
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new(c.name).size(17.0).family(bold()));
+                                    if *there {
+                                        pill(ui, "Already installed", p.muted);
+                                    } else {
+                                        pill(ui, "Missing", p.wine_text);
+                                    }
+                                });
+                                for l in lines {
+                                    ui.add(egui::Label::new(RichText::new(glyphs(&l)).size(13.5).color(p.muted)).wrap());
+                                }
+                            });
+                        });
+                    });
+                    ui.add_space(6.0);
+                }
+                if !v.report.messages.is_empty() {
+                    let lines = v.report.messages.iter().map(|e| match &e.symptom {
+                        drip::log::Symptom::MessageBox { text } => drip::report::one_line(text),
+                        _ => text(e),
+                    });
+                    entry(ui, "Error dialogs it showed", p.ink, lines.collect());
+                }
+                if !v.report.unknown.is_empty() {
+                    entry(ui, "Missing files the program should bring itself", p.ink, v.report.unknown.iter().map(text).collect());
+                }
+                ui.add_space(20.0);
+            });
+        });
+        let target = v.target.clone();
+        if copy {
+            let md = v.report_md.clone();
+            self.copy_text(md);
+        } else if install {
+            let picked = v.comps.iter().filter(|(_, on, _)| *on).map(|(c, _, _)| *c).collect();
+            self.ask_install(picked, &target);
+        } else if again {
+            self.ask_run(target);
+        } else if back {
+            self.stage = if self.view.is_some() { Stage::Results } else { Stage::Pick };
+        }
+    }
+
     fn ui_last_run(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            ui.vertical(|ui| title(ui, "Last run", "Report of the last program started with `drip run`."));
+            ui.vertical(|ui| title(ui, "Last run", "Report of the last program DRIP started or watched."));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
                 if secondary(ui, true, format!("{}  Refresh", icon::ARROW_CLOCKWISE)).clicked() {
                     self.reload_last_run();
@@ -1582,7 +1938,7 @@ impl App {
                 ui,
                 icon::PULSE,
                 "No runs recorded yet",
-                "Launch a game with `drip run -- %command%` (Steam) or `drip run -- wine game.exe`.",
+                "Scan a program and press Run and watch, or launch a Steam game with `drip run -- %command%`.",
             );
             return;
         };
@@ -1592,7 +1948,7 @@ impl App {
         let copy_label = self.copy_label();
         card(ui, |ui| {
             egui::Grid::new("lastrun").num_columns(2).spacing([18.0, 6.0]).show(ui, |ui| {
-                for (k, label) in [("prefix", "Prefix"), ("log", "Log"), ("rapor", "Report")] {
+                for (k, label) in [("exe", "Program"), ("prefix", "Prefix"), ("log", "Log"), ("rapor", "Report")] {
                     if let Some(v) = kv.get(k).filter(|v| !v.is_empty()) {
                         muted(ui, label);
                         ui.label(v);
@@ -1611,7 +1967,8 @@ impl App {
         if copy {
             let log = PathBuf::from(kv.get("log").cloned().unwrap_or_default());
             let prefix = PathBuf::from(kv.get("prefix").cloned().unwrap_or_default());
-            self.copy_last_run_report(log, prefix);
+            let exe = kv.get("exe").filter(|e| !e.is_empty()).map(PathBuf::from);
+            self.copy_last_run_report(log, prefix, exe);
         }
         if fix {
             self.confirm = Some(Confirm::FixLast);
@@ -1998,6 +2355,33 @@ impl App {
             });
             ui.add_space(6.0);
             card(ui, |ui| {
+                ui.label(RichText::new(t("Updates")).size(16.0).family(bold()));
+                muted(ui, tf("DRIP {}. New versions are only announced, never installed by themselves.", &[&env!("CARGO_PKG_VERSION")]));
+                ui.add_space(4.0);
+                ui.checkbox(&mut self.settings.check_updates, t("Ask GitHub once a day whether a new version is out"));
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if secondary(ui, !self.update_checking, "Check now").clicked() {
+                        self.check_update(true);
+                    }
+                    if self.update_checking {
+                        ui.add(egui::Spinner::new().color(pal().wine));
+                    } else if let Some(v) = &self.update {
+                        update_line(ui, v);
+                    }
+                    match &self.update_msg {
+                        Some(Ok(m)) => {
+                            ui.label(RichText::new(m).color(pal().ok));
+                        }
+                        Some(Err(e)) => {
+                            ui.add(egui::Label::new(RichText::new(e).color(pal().wine_text)).wrap());
+                        }
+                        None => {}
+                    }
+                });
+            });
+            ui.add_space(6.0);
+            card(ui, |ui| {
                 ui.label(RichText::new(t("Appearance")).size(16.0).family(bold()));
                 ui.add_space(4.0);
                 let mut dark = self.settings_saved.dark_theme;
@@ -2098,6 +2482,7 @@ impl App {
         let Some(c) = self.confirm.clone() else { return };
         let mut close = false;
         let mut run: Option<(String, Vec<String>)> = None;
+        let mut launch: Option<target::Target> = None;
         let resp = egui::Modal::new(egui::Id::unique("depfinder-confirm"))
             .frame(egui::Frame::new().fill(pal().bg).stroke(Stroke::new(2.0, pal().ink)).corner_radius(0).inner_margin(Margin::same(26)))
             .show(ctx, |ui| {
@@ -2196,6 +2581,37 @@ impl App {
                             }
                         });
                     }
+                    Confirm::Launch { target, warning } => {
+                        ui.label(RichText::new(t("Start the program?")).heading());
+                        ui.add_space(6.0);
+                        banner(ui, pal().warn, icon::WARNING, "This Wine will update the prefix", warning);
+                        ui.add_space(12.0);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if primary(ui, true, "Start").clicked() {
+                                launch = Some(target.clone());
+                            }
+                            if secondary(ui, true, "Cancel").clicked() {
+                                close = true;
+                            }
+                        });
+                    }
+                    Confirm::SteamOption => {
+                        ui.label(RichText::new(t("Start this game from Steam")).heading());
+                        ui.add_space(6.0);
+                        ui.add(egui::Label::new(t("Steam has to start its own games. In the game's Properties, write this under Launch options, then start the game. The report appears on the Last run page.")).wrap());
+                        ui.add_space(6.0);
+                        ui.label(RichText::new(drip::launch::STEAM_OPTION).monospace().size(15.0));
+                        ui.add_space(12.0);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if primary(ui, true, "Copy").clicked() {
+                                ui.ctx().copy_text(drip::launch::STEAM_OPTION.into());
+                                close = true;
+                            }
+                            if secondary(ui, true, "Close").clicked() {
+                                close = true;
+                            }
+                        });
+                    }
                     Confirm::FixLast => {
                         ui.label(RichText::new(t("Install from last run")).heading());
                         ui.add_space(6.0);
@@ -2216,7 +2632,10 @@ impl App {
         if resp.should_close() {
             close = true;
         }
-        if let Some((title, args)) = run {
+        if let Some(target) = launch {
+            self.confirm = None;
+            self.start_run(target);
+        } else if let Some((title, args)) = run {
             if !matches!(c, Confirm::Install { .. }) {
                 self.rescan_after_job = None;
             }
@@ -2241,7 +2660,8 @@ impl App {
         let plan_pending = matches!(&self.confirm, Some(Confirm::Install { plan: None, .. }));
         let pending = self.scanning
             || self.health_checking
-            || self.job_running
+            || self.run_loading
+            || (self.job_running && !(self.live_shot && self.job_log.len() > 2))
             || plan_pending
             || self.auto_click.is_some()
             || self.auto.values().any(|a| matches!(a, AutoScan::Running));
@@ -2476,6 +2896,23 @@ fn scan_target(t: &str, prefix: Option<PathBuf>) -> Result<ScanView, String> {
         .collect();
     let report_md = drip::bugreport::markdown(&drip::bugreport::Subject::Scan(&report), &target.prefix, target.wine.as_deref());
     Ok(ScanView { target, report, runner, selected, gfx, report_md })
+}
+
+/// "DRIP 0.6.0 is out" satırı; tıklanınca sürüm sayfasını açar.
+fn update_line(ui: &mut egui::Ui, version: &str) {
+    let r = ui
+        .add(egui::Label::new(job(&tf("DRIP {} is out — see what's new", &[&version]), 15.0, pal().wine_text, bold())).sense(egui::Sense::click()))
+        .on_hover_text(drip::update::PAGE);
+    if r.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    if r.clicked() {
+        let _ = Command::new("xdg-open").arg(drip::update::PAGE).spawn();
+    }
+}
+
+fn file_label(p: &Path) -> String {
+    p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
 /// Kurulamayan plan adımı (Action::Unavailable metni)
